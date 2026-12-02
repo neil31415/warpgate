@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.31.1-modified"
+    "version": "v0.31.1-1-g648b2185-modified"
   },
   "servers": [
     {
@@ -7384,6 +7384,8 @@
           "ticket_approval_grace_seconds": {
             "type": "integer",
             "format": "int64",
+            "description": "Between 60 seconds and 365 days.",
+            "maximum": 31536000.0,
             "minimum": 60.0
           },
           "ticket_max_schedule_span_seconds": {

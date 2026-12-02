@@ -10,9 +10,9 @@ A self-service request may send:
 - `valid_from` plus `valid_until`. Both are absolute instants.
 - `valid_from` plus `duration_seconds`. The server stores the resulting `valid_until`, which is what the approver sees.
 
-`timezone` is an IANA name (for example `Europe/Berlin`). It is how the approval screen shows the window in the requester's zone; the instants themselves are UTC. The approver's own zone is the browser's.
+`timezone` is an IANA name browsers can format (for example `Europe/Berlin`). Names such as `Factory` and `Etc/Unknown` are rejected. It is how the approval screen shows the window in the requester's zone; the instants themselves are UTC. The approver's own zone is the browser's.
 
-An approved request that is not activated before `valid_until` expires. A duration-only approval expires if it is not activated within `ticket_approval_grace_seconds` of approval (default 24 hours, minimum 60). Admins revoke an approved-but-unactivated request with `POST /ticket-requests/{id}/revoke`. An already activated ticket is removed by deleting the ticket, which also closes its sessions.
+An approved request that is not activated before `valid_until` expires. A duration-only approval expires if it is not activated within `ticket_approval_grace_seconds` of approval (default 24 hours, minimum 60 seconds, maximum 365 days). A value outside that range is rejected by the API. A hand-edited value that cannot be added to a timestamp does not expire approvals and does not stop the session sweep. Admins revoke an approved-but-unactivated request with `POST /ticket-requests/{id}/revoke`. An already activated ticket is removed by deleting the ticket, which also closes its sessions.
 
 ## Weekly schedule
 

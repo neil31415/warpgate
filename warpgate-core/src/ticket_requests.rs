@@ -174,7 +174,8 @@ pub async fn create_ticket_request(
                 effective_uses,
                 &params.description,
                 TicketOrigin::RoleAccess,
-            ),
+            )
+            .map_err(CreateTicketRequestError::InvalidInput)?,
         )
         .await?;
 
@@ -294,7 +295,7 @@ fn request_model(
 }
 
 /// Absolute windows are copied onto the ticket. A duration-only request starts
-/// its clock at this call.
+/// its clock at this call. Overflow is an error, not a panic.
 fn minted_ticket<'a>(
     user_id: UserId,
     target_id: TargetId,
@@ -302,16 +303,17 @@ fn minted_ticket<'a>(
     uses: Option<i16>,
     description: &'a str,
     origin: TicketOrigin,
-) -> MintedTicket<'a> {
+) -> Result<MintedTicket<'a>, String> {
     let now = OffsetDateTime::now_utc();
     let (valid_from, expiry, schedule) = if window.is_activation_relative() {
-        (
-            None,
-            window
-                .duration_seconds
-                .map(|duration| now + Duration::seconds(duration)),
-            None,
-        )
+        let expiry = window
+            .duration_seconds
+            .map(|duration| {
+                now.checked_add(Duration::seconds(duration))
+                    .ok_or_else(|| "ticket expiry is out of range".to_string())
+            })
+            .transpose()?;
+        (None, expiry, None)
     } else {
         (
             window.valid_from,
@@ -319,7 +321,7 @@ fn minted_ticket<'a>(
             window.schedule.clone(),
         )
     };
-    MintedTicket {
+    Ok(MintedTicket {
         user_id,
         target_id,
         expiry,
@@ -328,7 +330,7 @@ fn minted_ticket<'a>(
         uses,
         description,
         origin,
-    }
+    })
 }
 
 async fn insert_self_service_ticket(
@@ -481,11 +483,21 @@ pub async fn activate_ticket_request(
             (None, max) => max,
         };
         if let Some(resolved_at) = request.resolved_at {
-            let deadline = resolved_at + Duration::seconds(policy.ticket_approval_grace_seconds);
-            if deadline < now {
-                return Err(ActivateTicketRequestError::Rejected(
-                    "the approval expired before it was activated".into(),
-                ));
+            // Overflow means the deadline is past the representable range, so
+            // the approval has not expired. A panicking add would kill the caller.
+            match approval_deadline(resolved_at, policy.ticket_approval_grace_seconds) {
+                Some(deadline) if deadline < now => {
+                    return Err(ActivateTicketRequestError::Rejected(
+                        "the approval expired before it was activated".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    warn!(
+                        grace = policy.ticket_approval_grace_seconds,
+                        "approval grace is out of range; treating the approval as not yet expired"
+                    );
+                }
             }
         }
     } else if let Err(message) = recheck_resolved_window(&window, limits, now) {
@@ -512,7 +524,8 @@ pub async fn activate_ticket_request(
             max_uses,
             &request.description,
             TicketOrigin::AdminApproved,
-        ),
+        )
+        .map_err(ActivateTicketRequestError::Rejected)?,
     )
     .await?;
 
@@ -605,15 +618,6 @@ pub async fn revoke_ticket_request(
     admin_user_id: Option<UserId>,
     reason: Option<String>,
 ) -> Result<Option<TicketRequest::Model>, WarpgateError> {
-    let Some(request) = TicketRequest::Entity::find_by_id(request_id)
-        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Approved))
-        .filter(TicketRequest::Column::TicketId.is_null())
-        .one(db)
-        .await?
-    else {
-        return Ok(None);
-    };
-
     let reason = reason.map(|reason| {
         if reason.chars().count() > 2000 {
             reason.chars().take(2000).collect()
@@ -622,16 +626,49 @@ pub async fn revoke_ticket_request(
         }
     });
 
-    let mut active: TicketRequest::ActiveModel = request.into();
-    active.status = Set(TicketRequestStatus::Revoked);
-    active.resolved_by_user_id = Set(admin_user_id);
-    active.deny_reason = Set(reason);
-    let updated = active.update(db).await?;
+    // Conditional, so a concurrent activation that already wrote ticket_id wins
+    // and this revoke cannot mark a live ticket as revoked.
+    let updated = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Revoked),
+        )
+        .col_expr(TicketRequest::Column::DenyReason, Expr::value(reason))
+        .filter(TicketRequest::Column::Id.eq(request_id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Approved))
+        .filter(TicketRequest::Column::TicketId.is_null())
+        .exec(db)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Ok(None);
+    }
+    let Some(row) = TicketRequest::Entity::find_by_id(request_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
     info!(
         "Admin {:?} revoked ticket request {}",
         admin_user_id, request_id
     );
-    Ok(Some(updated))
+    Ok(Some(row))
+}
+
+/// `None` when adding the grace would overflow. Callers treat that as "not yet expired".
+fn approval_deadline(resolved_at: OffsetDateTime, grace_seconds: i64) -> Option<OffsetDateTime> {
+    if grace_seconds < 0 {
+        return None;
+    }
+    resolved_at.checked_add(Duration::seconds(grace_seconds))
+}
+
+/// `None` when subtracting the grace would overflow. The sweep then skips grace expiry.
+fn grace_cutoff(now: OffsetDateTime, grace_seconds: i64) -> Option<OffsetDateTime> {
+    if grace_seconds < 0 {
+        return None;
+    }
+    now.checked_sub(Duration::seconds(grace_seconds))
 }
 
 /// Marks approvals whose window has closed, and duration-only approvals that
@@ -642,7 +679,6 @@ pub async fn expire_lapsed_ticket_requests(
 ) -> Result<u64, WarpgateError> {
     let policy = Parameters::Entity::get(db).await?;
     let now = OffsetDateTime::now_utc();
-    let grace_cutoff = now - Duration::seconds(policy.ticket_approval_grace_seconds);
 
     let by_window = TicketRequest::Entity::update_many()
         .col_expr(
@@ -657,6 +693,14 @@ pub async fn expire_lapsed_ticket_requests(
         .filter(TicketRequest::Column::ValidUntil.lt(now))
         .exec(db)
         .await?;
+
+    let Some(grace_cutoff) = grace_cutoff(now, policy.ticket_approval_grace_seconds) else {
+        error!(
+            grace = policy.ticket_approval_grace_seconds,
+            "ticket approval grace is out of range; skipping grace expiry"
+        );
+        return Ok(by_window.rows_affected);
+    };
 
     let by_grace = TicketRequest::Entity::update_many()
         .col_expr(
@@ -1114,5 +1158,95 @@ mod tests {
         assert_eq!(stored.start, "09:00");
         assert!(stored.days.contains(&ScheduleDay::Fri));
         assert!(!stored.days.contains(&ScheduleDay::Sat));
+    }
+
+    async fn set_grace(db: &sea_orm::DatabaseConnection, grace: i64) {
+        let mut policy: Parameters::ActiveModel = Parameters::Entity::get(db).await.unwrap().into();
+        policy.ticket_approval_grace_seconds = Set(grace);
+        policy.ticket_max_duration_seconds = Set(None);
+        policy.update(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_grace_does_not_panic_the_sweep_or_activation() {
+        let (db, config, user_id, _) = fixture().await;
+        set_grace(&db, i64::MAX).await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "huge grace".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 0);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Approved
+        );
+        assert!(
+            activate_ticket_request(&db, created.request.id, user_id)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_duration_is_rejected_at_activation() {
+        let (db, config, user_id, _) = fixture().await;
+        set_grace(&db, 3600).await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "huge duration".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut row: TicketRequest::ActiveModel =
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        row.requested_duration_seconds = Set(Some(i64::MAX));
+        row.update(&db).await.unwrap();
+        let rejected = activate_ticket_request(&db, created.request.id, user_id).await;
+        assert!(rejected.is_err());
+        if let Err(error) = rejected {
+            assert!(error.to_string().contains("out of range"));
+        }
     }
 }

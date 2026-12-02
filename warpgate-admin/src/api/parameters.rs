@@ -307,7 +307,8 @@ struct ParameterUpdate {
     pub ticket_max_uses: Option<Option<i16>>,
     pub ticket_require_description: Option<bool>,
     pub ticket_request_show_all_targets: Option<bool>,
-    #[oai(validator(minimum(value = "60")))]
+    /// Between 60 seconds and 365 days.
+    #[oai(validator(minimum(value = "60"), maximum(value = "31536000")))]
     pub ticket_approval_grace_seconds: Option<i64>,
     #[oai(deserialize_with = "parse_nullable", validator(minimum(value = "60")))]
     pub ticket_max_schedule_span_seconds: Option<Option<i64>>,
@@ -1048,6 +1049,8 @@ mod tests {
         for body in [
             json!({ "ticket_max_uses": -1 }),
             json!({ "ticket_max_duration_seconds": 0 }),
+            json!({ "ticket_approval_grace_seconds": 59 }),
+            json!({ "ticket_approval_grace_seconds": 31_536_001 }),
             json!({ "lp_ip_max_attempts": -5 }),
             json!({ "lp_ip_block_duration_multiplier": 0.5 }),
         ] {
@@ -1056,5 +1059,19 @@ mod tests {
                 "{body} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn approval_grace_accepts_one_minute_through_one_year() {
+        assert!(
+            ParameterUpdate::parse_from_json(Some(json!({ "ticket_approval_grace_seconds": 60 })))
+                .is_ok()
+        );
+        assert!(
+            ParameterUpdate::parse_from_json(Some(
+                json!({ "ticket_approval_grace_seconds": 31_536_000 })
+            ))
+            .is_ok()
+        );
     }
 }
