@@ -279,8 +279,8 @@ class TestHTTPUserAuthTicket:
                 "expiry": (datetime.now(timezone.utc) + timedelta(days=6)).isoformat(),
                 "schedule": {
                     "days": [other],
-                    "start": "00:00",
-                    "end": "23:59",
+                    "start": "09:00",
+                    "end": "10:00",
                     "timezone": "UTC",
                 },
             },
