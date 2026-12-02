@@ -21,8 +21,9 @@ use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::login_protection::FailedAttemptInfo;
 use warpgate_core::{
-    AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_for_target, validate_ticket, vet_credential_bearer, wait_for_auth_completion,
+    AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, TicketCheck,
+    ValidatedTicket, authorize_for_target, validate_ticket, vet_credential_bearer,
+    wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
 
@@ -139,7 +140,7 @@ pub async fn authenticate_kubernetes_user(
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
     let identity = if let Some(secret) = ticket_secret {
-        validate_ticket(
+        match validate_ticket(
             &services.db,
             &services.login_protection,
             &Secret::new(secret.to_owned()),
@@ -147,7 +148,20 @@ pub async fn authenticate_kubernetes_user(
             crate::PROTOCOL_NAME,
         )
         .await?
-        .map(KubernetesIdentity::Ticket)
+        {
+            TicketCheck::Valid(ticket) => Some(KubernetesIdentity::Ticket(ticket)),
+            // A real ticket used outside its window is not a failed guess, so it
+            // does not count toward lockout. The holder is told why.
+            TicketCheck::Denied {
+                message: Some(message),
+            } => {
+                return Err(poem::Error::from_string(
+                    message.to_owned(),
+                    poem::http::StatusCode::FORBIDDEN,
+                ));
+            }
+            TicketCheck::Denied { message: None } => None,
+        }
     } else {
         authenticate(req, services).await?
     };

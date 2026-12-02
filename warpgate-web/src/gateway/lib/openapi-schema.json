@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.31.0-18-ge419220fe-modified"
+    "version": "v0.31.1-modified"
   },
   "servers": [
     {
@@ -1152,6 +1152,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1780,6 +1790,21 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA zone the requester picked. Required with a window or schedule."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
           "description": {
             "type": "string"
           }
@@ -2103,6 +2128,7 @@
           "ticket_self_service_enabled",
           "ticket_require_description",
           "ticket_request_show_all_targets",
+          "ticket_approval_grace_seconds",
           "target_click_action",
           "open_targets_in_new_tab",
           "web_clients_enabled",
@@ -2166,6 +2192,14 @@
           },
           "ticket_request_show_all_targets": {
             "type": "boolean"
+          },
+          "ticket_approval_grace_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ticket_max_schedule_span_seconds": {
+            "type": "integer",
+            "format": "int64"
           },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
@@ -2319,9 +2353,16 @@
             "type": "integer",
             "format": "int16"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
           "expiry": {
             "type": "string",
             "format": "date-time"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
           },
           "created": {
             "type": "string",
@@ -2492,6 +2533,19 @@
             "format": "uint16"
           }
         }
+      },
+      "ScheduleDay": {
+        "type": "string",
+        "description": "Day of a weekly schedule. Stored and sent as a lowercase abbreviation.",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ]
       },
       "SetupState": {
         "type": "object",
@@ -2696,6 +2750,23 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Inclusive start of an absolute window. `None` when the ticket starts at activation."
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Inclusive end of an absolute window, or the overall end of a weekly schedule."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA zone the requester used when choosing the window. Display only;\ninstants are stored in UTC."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
           "description": {
             "type": "string"
           },
@@ -2755,6 +2826,20 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
           "description": {
             "type": "string"
           },
@@ -2799,7 +2884,9 @@
         "enum": [
           "Pending",
           "Approved",
-          "Denied"
+          "Denied",
+          "Revoked",
+          "Expired"
         ]
       },
       "TicketRequestTarget": {
@@ -2917,6 +3004,37 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/TargetKind"
+          }
+        }
+      },
+      "WeeklySchedule": {
+        "type": "object",
+        "title": "WeeklySchedule",
+        "description": "Weekly civil-time window. `end` is exclusive and must be later the same day.",
+        "required": [
+          "days",
+          "start",
+          "end",
+          "timezone"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleDay"
+            }
+          },
+          "start": {
+            "type": "string",
+            "description": "`HH:MM`, 24-hour, local to [`Self::timezone`]."
+          },
+          "end": {
+            "type": "string",
+            "description": "`HH:MM`, 24-hour, exclusive, local to [`Self::timezone`]."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone, for example `Europe/Berlin`."
           }
         }
       }

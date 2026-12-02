@@ -34,8 +34,8 @@ use warpgate_core::auth::submit_credential;
 use warpgate_core::login_protection::FailedAttemptInfo;
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
-    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorization, WarpgateServerHandle,
-    authorize_and_spend_ticket, authorize_for_target_by_name,
+    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorization, TicketGrant,
+    WarpgateServerHandle, authorize_and_spend_ticket, authorize_for_target_by_name,
 };
 use warpgate_desktop_ui::AuthPrompt;
 
@@ -59,8 +59,8 @@ pub enum DesktopAuthOutcome<O> {
     /// the per-protocol holding screen.
     NeedsInteractive(InteractiveAuth),
     /// Rejected, invalid, blocked, or a required factor that can't be collected over the
-    /// desktop protocol.
-    Failed,
+    /// desktop protocol. `message` is set when a valid ticket was used outside its window.
+    Failed { message: Option<&'static str> },
 }
 
 /// Evaluate the viewer's submitted credentials for the protocol whose options
@@ -94,7 +94,7 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                 .is_some()
             {
                 warn!(ip = %remote_ip, protocol = %O::PROTOCOL, "Desktop auth attempt from blocked IP");
-                return Ok(DesktopAuthOutcome::Failed);
+                return Ok(DesktopAuthOutcome::Failed { message: None });
             }
             if services
                 .login_protection
@@ -103,7 +103,7 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                 .is_some()
             {
                 warn!(username = %username, protocol = %O::PROTOCOL, "Desktop auth attempt for locked user");
-                return Ok(DesktopAuthOutcome::Failed);
+                return Ok(DesktopAuthOutcome::Failed { message: None });
             }
 
             let session_id = server_handle.lock().await.user_session_id();
@@ -144,7 +144,7 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                             credential_type: "password".to_string(),
                         })
                         .await;
-                    return Ok(DesktopAuthOutcome::Failed);
+                    return Ok(DesktopAuthOutcome::Failed { message: None });
                 }
             }
 
@@ -170,7 +170,7 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                     let Some(identity) =
                         AuthorizedIdentity::from_auth_state(&*state_arc.lock().await)
                     else {
-                        return Ok(DesktopAuthOutcome::Failed);
+                        return Ok(DesktopAuthOutcome::Failed { message: None });
                     };
                     let authorization =
                         finalize_user_auth::<O>(services, &identity, &target_name).await?;
@@ -190,7 +190,9 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                         remote_ip,
                     }))
                 }
-                AuthResult::Need(_) | AuthResult::Rejected => Ok(DesktopAuthOutcome::Failed),
+                AuthResult::Need(_) | AuthResult::Rejected => {
+                    Ok(DesktopAuthOutcome::Failed { message: None })
+                }
             }
         }
         AuthSelector::Ticket { secret } => {
@@ -203,14 +205,14 @@ pub async fn authenticate<O: TargetOptionsVariant>(
             )
             .await?
             {
-                Some(authorization) => {
+                TicketGrant::Authorized(authorization) => {
                     let target_name = authorization.target().name.clone();
                     let Ok(authorization) = authorization.narrow::<O>() else {
                         bail!("Target {target_name} is not a {} target", O::PROTOCOL);
                     };
                     Ok(DesktopAuthOutcome::Authorized { authorization })
                 }
-                None => Ok(DesktopAuthOutcome::Failed),
+                TicketGrant::Denied { message } => Ok(DesktopAuthOutcome::Failed { message }),
             }
         }
     }

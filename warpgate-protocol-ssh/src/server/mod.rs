@@ -22,6 +22,7 @@ pub use russh_handler::ServerHandler;
 pub use session::ServerSession;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::unbounded_channel;
 use tracing::*;
 use warpgate_common::ListenEndpoint;
@@ -109,6 +110,7 @@ async fn _handle_connection(
     };
 
     let handler = ServerHandler { event_tx, banner };
+    let russh_handle = Arc::new(Mutex::new(None));
 
     let session = match ServerSession::start(
         remote_address,
@@ -117,6 +119,7 @@ async fn _handle_connection(
         session_handle_rx,
         event_rx,
         client_closer,
+        russh_handle.clone(),
     )
     .await
     {
@@ -171,7 +174,12 @@ async fn _handle_connection(
 
     tokio::task::Builder::new()
         .name(&format!("SSH {id} protocol"))
-        .spawn(_run_stream(russh_config, wrapped_stream, handler))?;
+        .spawn(_run_stream(
+            russh_config,
+            wrapped_stream,
+            handler,
+            russh_handle,
+        ))?;
 
     Ok(())
 }
@@ -180,12 +188,14 @@ async fn _run_stream<R>(
     config: Arc<russh::server::Config>,
     socket: R,
     handler: ServerHandler,
+    russh_handle: Arc<Mutex<Option<russh::server::Handle>>>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ret = async move {
         let session = russh::server::run_stream(config, socket, handler).await?;
+        *russh_handle.lock().await = Some(session.handle());
         session.await?;
         Ok(())
     }

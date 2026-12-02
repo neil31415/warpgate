@@ -11,7 +11,10 @@ use time::{Duration, OffsetDateTime};
 use tracing::*;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
-use warpgate_common::{Secret, TargetId, UserId, WarpgateError};
+use warpgate_common::{
+    AccessWindowInput, ResolvedWindow, Secret, TargetId, UserId, WarpgateError, WeeklySchedule,
+    WindowLimits, WindowPolicy, recheck_resolved_window, resolve_access_window,
+};
 use warpgate_db_entities::Ticket::TicketOrigin;
 use warpgate_db_entities::TicketRequest::TicketRequestStatus;
 use warpgate_db_entities::{Parameters, Target, Ticket, TicketRequest, begin_write};
@@ -36,6 +39,10 @@ pub struct CreateTicketRequestParams {
     pub username: String,
     pub target_name: String,
     pub duration_seconds: Option<i64>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub valid_until: Option<OffsetDateTime>,
+    pub timezone: Option<String>,
+    pub schedule: Option<WeeklySchedule>,
     pub description: String,
 }
 
@@ -111,29 +118,28 @@ pub async fn create_ticket_request(
     let max_duration = target
         .ticket_max_duration_seconds
         .or(policy.ticket_max_duration_seconds);
-    let effective_duration = match params.duration_seconds {
-        Some(duration) => {
-            if duration <= 0 {
-                return Err(CreateTicketRequestError::InvalidInput(
-                    "Duration must be a positive number".into(),
-                ));
-            }
-            if duration < 60 {
-                return Err(CreateTicketRequestError::InvalidInput(
-                    "Minimum ticket duration is 60 seconds".into(),
-                ));
-            }
-            if let Some(max_duration) = max_duration
-                && duration > max_duration
-            {
-                return Err(CreateTicketRequestError::InvalidInput(format!(
-                    "Requested duration exceeds maximum of {max_duration} seconds",
-                )));
-            }
-            Some(duration)
-        }
-        None => max_duration,
-    };
+    let mut window = resolve_access_window(
+        AccessWindowInput {
+            valid_from: params.valid_from,
+            valid_until: params.valid_until,
+            duration_seconds: params.duration_seconds,
+            timezone: params.timezone,
+            schedule: params.schedule,
+        },
+        WindowPolicy::SelfService,
+        WindowLimits {
+            max_duration_seconds: max_duration,
+            max_schedule_span_seconds: policy.ticket_max_schedule_span_seconds,
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .map_err(CreateTicketRequestError::InvalidInput)?;
+    // A request that names no window still gets the configured maximum, and the
+    // clock starts at activation. An absolute window keeps the instants the
+    // approver will see.
+    if window.is_activation_relative() && window.duration_seconds.is_none() {
+        window.duration_seconds = max_duration;
+    }
 
     // Uses are always admin-controlled (target-level or global policy), not user-specified
     let effective_uses = target.ticket_max_uses.or(policy.ticket_max_uses);
@@ -161,29 +167,30 @@ pub async fn create_ticket_request(
 
         let (ticket_id, secret) = insert_self_service_ticket(
             &txn,
-            params.user_id,
-            target.id,
-            effective_duration,
-            effective_uses,
-            &params.description,
-            TicketOrigin::RoleAccess,
+            minted_ticket(
+                params.user_id,
+                target.id,
+                &window,
+                effective_uses,
+                &params.description,
+                TicketOrigin::RoleAccess,
+            )
+            .map_err(CreateTicketRequestError::InvalidInput)?,
         )
         .await?;
 
         let request_id = Uuid::new_v4();
-        let request = TicketRequest::ActiveModel {
-            id: Set(request_id),
-            user_id: Set(params.user_id),
-            target_id: Set(target.id),
-            requested_duration_seconds: Set(effective_duration),
-            description: Set(params.description),
-            status: Set(TicketRequestStatus::Approved),
-            resolved_by_user_id: Set(None),
-            ticket_id: Set(Some(ticket_id)),
-            created: Set(OffsetDateTime::now_utc()),
-            resolved_at: Set(Some(OffsetDateTime::now_utc())),
-            deny_reason: Set(None),
-        };
+        let request = request_model(
+            request_id,
+            params.user_id,
+            target.id,
+            &window,
+            params.description,
+            TicketRequestStatus::Approved,
+            None,
+            Some(ticket_id),
+            Some(OffsetDateTime::now_utc()),
+        );
         let request_model = request.insert(&txn).await?;
 
         txn.commit().await?;
@@ -206,19 +213,17 @@ pub async fn create_ticket_request(
         })
     } else {
         let request_id = Uuid::new_v4();
-        let request = TicketRequest::ActiveModel {
-            id: Set(request_id),
-            user_id: Set(params.user_id),
-            target_id: Set(target.id),
-            requested_duration_seconds: Set(effective_duration),
-            description: Set(params.description),
-            status: Set(TicketRequestStatus::Pending),
-            resolved_by_user_id: Set(None),
-            ticket_id: Set(None),
-            created: Set(OffsetDateTime::now_utc()),
-            resolved_at: Set(None),
-            deny_reason: Set(None),
-        };
+        let request = request_model(
+            request_id,
+            params.user_id,
+            target.id,
+            &window,
+            params.description,
+            TicketRequestStatus::Pending,
+            None,
+            None,
+            None,
+        );
         let request_model = request.insert(db_conn).await?;
 
         info!(
@@ -247,31 +252,108 @@ fn audit_self_service_ticket(ticket_id: Uuid, user_id: UserId, username: String,
     .emit();
 }
 
-async fn insert_self_service_ticket(
-    db_conn: &impl ConnectionTrait,
+struct MintedTicket<'a> {
     user_id: UserId,
     target_id: TargetId,
-    duration_seconds: Option<i64>,
+    expiry: Option<OffsetDateTime>,
+    valid_from: Option<OffsetDateTime>,
+    schedule: Option<WeeklySchedule>,
     uses: Option<i16>,
-    description: &str,
+    description: &'a str,
     origin: TicketOrigin,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_model(
+    id: Uuid,
+    user_id: UserId,
+    target_id: TargetId,
+    window: &ResolvedWindow,
+    description: String,
+    status: TicketRequestStatus,
+    resolved_by: Option<UserId>,
+    ticket_id: Option<Uuid>,
+    resolved_at: Option<OffsetDateTime>,
+) -> TicketRequest::ActiveModel {
+    TicketRequest::ActiveModel {
+        id: Set(id),
+        user_id: Set(user_id),
+        target_id: Set(target_id),
+        requested_duration_seconds: Set(window.duration_seconds),
+        valid_from: Set(window.valid_from),
+        valid_until: Set(window.valid_until),
+        timezone: Set(window.timezone.clone()),
+        schedule: Set(window.schedule.clone()),
+        description: Set(description),
+        status: Set(status),
+        resolved_by_user_id: Set(resolved_by),
+        ticket_id: Set(ticket_id),
+        created: Set(OffsetDateTime::now_utc()),
+        resolved_at: Set(resolved_at),
+        deny_reason: Set(None),
+    }
+}
+
+/// Absolute windows are copied onto the ticket. A duration-only request starts
+/// its clock at this call. Overflow is an error, not a panic.
+fn minted_ticket<'a>(
+    user_id: UserId,
+    target_id: TargetId,
+    window: &ResolvedWindow,
+    uses: Option<i16>,
+    description: &'a str,
+    origin: TicketOrigin,
+) -> Result<MintedTicket<'a>, String> {
+    let now = OffsetDateTime::now_utc();
+    let (valid_from, expiry, schedule) = if window.is_activation_relative() {
+        let expiry = window
+            .duration_seconds
+            .map(|duration| {
+                now.checked_add(Duration::seconds(duration))
+                    .ok_or_else(|| "ticket expiry is out of range".to_string())
+            })
+            .transpose()?;
+        (None, expiry, None)
+    } else {
+        (
+            window.valid_from,
+            window.valid_until,
+            window.schedule.clone(),
+        )
+    };
+    Ok(MintedTicket {
+        user_id,
+        target_id,
+        expiry,
+        valid_from,
+        schedule,
+        uses,
+        description,
+        origin,
+    })
+}
+
+async fn insert_self_service_ticket(
+    db_conn: &impl ConnectionTrait,
+    ticket: MintedTicket<'_>,
 ) -> Result<(Uuid, Secret<String>), WarpgateError> {
     let secret = generate_ticket_secret();
     let ticket_id = Uuid::new_v4();
-    let expiry = duration_seconds.map(|d| OffsetDateTime::now_utc() + Duration::seconds(d));
 
-    let ticket = Ticket::ActiveModel {
+    let row = Ticket::ActiveModel {
         id: Set(ticket_id),
         secret_hash: Set(hash_secret(secret.expose_secret())),
-        user_id: Set(user_id),
-        target_id: Set(target_id),
+        user_id: Set(ticket.user_id),
+        target_id: Set(ticket.target_id),
         created: Set(OffsetDateTime::now_utc()),
-        expiry: Set(expiry),
-        uses_left: Set(uses),
-        description: Set(description.to_string()),
-        origin: Set(origin),
+        expiry: Set(ticket.expiry),
+        valid_from: Set(ticket.valid_from),
+        schedule: Set(ticket.schedule),
+        uses_left: Set(ticket.uses),
+        description: Set(ticket.description.to_string()),
+        origin: Set(ticket.origin),
     };
-    ticket.insert(db_conn).await?;
+    row.insert(db_conn).await?;
 
     Ok((ticket_id, secret))
 }
@@ -309,6 +391,16 @@ pub async fn approve_ticket_request(
         return Err(WarpgateError::from(anyhow!("Target no longer exists")));
     }
 
+    // The approver is about to bind the stored window. Refuse one that has
+    // already closed so the approval cannot be activated later.
+    if let Some(until) = request.valid_until
+        && until < OffsetDateTime::now_utc()
+    {
+        return Err(WarpgateError::InvalidRequest(
+            "the access window has already ended".into(),
+        ));
+    }
+
     let mut active: TicketRequest::ActiveModel = request.into();
     active.status = Set(TicketRequestStatus::Approved);
     active.resolved_by_user_id = Set(admin_user_id);
@@ -331,6 +423,8 @@ pub enum ActivateTicketRequestError {
     AlreadyActivated,
     #[error("the requested target no longer exists")]
     TargetGone,
+    #[error("{0}")]
+    Rejected(String),
     #[error(transparent)]
     Internal(#[from] WarpgateError),
 }
@@ -372,16 +466,43 @@ pub async fn activate_ticket_request(
     };
 
     let policy = Parameters::Entity::get(db_conn).await?;
-    // Re-cap duration against current policy at activation time, in case
-    // max duration was lowered between approval and activation
     let max_duration = target
         .ticket_max_duration_seconds
         .or(policy.ticket_max_duration_seconds);
-    let effective_duration = match (request.requested_duration_seconds, max_duration) {
-        (Some(d), Some(max)) => Some(d.min(max)),
-        (Some(d), None) => Some(d),
-        (None, max) => max,
+    let limits = WindowLimits {
+        max_duration_seconds: max_duration,
+        max_schedule_span_seconds: policy.ticket_max_schedule_span_seconds,
     };
+    let now = OffsetDateTime::now_utc();
+    let mut window = window_of(&request);
+    if window.is_activation_relative() {
+        // Re-cap a duration-only ticket in case the maximum was lowered after approval.
+        window.duration_seconds = match (window.duration_seconds, max_duration) {
+            (Some(duration), Some(max)) => Some(duration.min(max)),
+            (Some(duration), None) => Some(duration),
+            (None, max) => max,
+        };
+        if let Some(resolved_at) = request.resolved_at {
+            // Overflow means the deadline is past the representable range, so
+            // the approval has not expired. A panicking add would kill the caller.
+            match approval_deadline(resolved_at, policy.ticket_approval_grace_seconds) {
+                Some(deadline) if deadline < now => {
+                    return Err(ActivateTicketRequestError::Rejected(
+                        "the approval expired before it was activated".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    warn!(
+                        grace = policy.ticket_approval_grace_seconds,
+                        "approval grace is out of range; treating the approval as not yet expired"
+                    );
+                }
+            }
+        }
+    } else if let Err(message) = recheck_resolved_window(&window, limits, now) {
+        return Err(ActivateTicketRequestError::Rejected(message));
+    }
 
     let max_uses = target.ticket_max_uses.or(policy.ticket_max_uses);
 
@@ -396,12 +517,15 @@ pub async fn activate_ticket_request(
 
     let (ticket_id, secret) = insert_self_service_ticket(
         &txn,
-        request.user_id,
-        request.target_id,
-        effective_duration,
-        max_uses,
-        &request.description,
-        TicketOrigin::AdminApproved,
+        minted_ticket(
+            request.user_id,
+            request.target_id,
+            &window,
+            max_uses,
+            &request.description,
+            TicketOrigin::AdminApproved,
+        )
+        .map_err(ActivateTicketRequestError::Rejected)?,
     )
     .await?;
 
@@ -476,6 +600,129 @@ pub async fn deny_ticket_request(
     Ok(Some(updated))
 }
 
+fn window_of(request: &TicketRequest::Model) -> ResolvedWindow {
+    ResolvedWindow {
+        valid_from: request.valid_from,
+        valid_until: request.valid_until,
+        duration_seconds: request.requested_duration_seconds,
+        timezone: request.timezone.clone(),
+        schedule: request.schedule.clone(),
+    }
+}
+
+/// Withdraw an approval that has not been activated. Activated tickets are
+/// removed with the ticket itself, which also closes sessions it admitted.
+pub async fn revoke_ticket_request(
+    db: &sea_orm::DatabaseConnection,
+    request_id: Uuid,
+    admin_user_id: Option<UserId>,
+    reason: Option<String>,
+) -> Result<Option<TicketRequest::Model>, WarpgateError> {
+    let reason = reason.map(|reason| {
+        if reason.chars().count() > 2000 {
+            reason.chars().take(2000).collect()
+        } else {
+            reason
+        }
+    });
+
+    // Conditional, so a concurrent activation that already wrote ticket_id wins
+    // and this revoke cannot mark a live ticket as revoked.
+    let updated = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Revoked),
+        )
+        .col_expr(TicketRequest::Column::DenyReason, Expr::value(reason))
+        .filter(TicketRequest::Column::Id.eq(request_id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Approved))
+        .filter(TicketRequest::Column::TicketId.is_null())
+        .exec(db)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Ok(None);
+    }
+    let Some(row) = TicketRequest::Entity::find_by_id(request_id)
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    info!(
+        "Admin {:?} revoked ticket request {}",
+        admin_user_id, request_id
+    );
+    Ok(Some(row))
+}
+
+/// `None` when adding the grace would overflow. Callers treat that as "not yet expired".
+fn approval_deadline(resolved_at: OffsetDateTime, grace_seconds: i64) -> Option<OffsetDateTime> {
+    if grace_seconds < 0 {
+        return None;
+    }
+    resolved_at.checked_add(Duration::seconds(grace_seconds))
+}
+
+/// `None` when subtracting the grace would overflow. The sweep then skips grace expiry.
+fn grace_cutoff(now: OffsetDateTime, grace_seconds: i64) -> Option<OffsetDateTime> {
+    if grace_seconds < 0 {
+        return None;
+    }
+    now.checked_sub(Duration::seconds(grace_seconds))
+}
+
+/// Marks approvals whose window has closed, and duration-only approvals that
+/// were not activated within the grace period. Pending requests with an
+/// absolute end are expired too, so they cannot be approved afterwards.
+pub async fn expire_lapsed_ticket_requests(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<u64, WarpgateError> {
+    let policy = Parameters::Entity::get(db).await?;
+    let now = OffsetDateTime::now_utc();
+
+    let by_window = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Expired),
+        )
+        .filter(
+            TicketRequest::Column::Status
+                .is_in([TicketRequestStatus::Pending, TicketRequestStatus::Approved]),
+        )
+        .filter(TicketRequest::Column::TicketId.is_null())
+        .filter(TicketRequest::Column::ValidUntil.lt(now))
+        .exec(db)
+        .await?;
+
+    let Some(grace_cutoff) = grace_cutoff(now, policy.ticket_approval_grace_seconds) else {
+        error!(
+            grace = policy.ticket_approval_grace_seconds,
+            "ticket approval grace is out of range; skipping grace expiry"
+        );
+        return Ok(by_window.rows_affected);
+    };
+
+    let by_grace = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Expired),
+        )
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Approved))
+        .filter(TicketRequest::Column::TicketId.is_null())
+        .filter(TicketRequest::Column::ValidUntil.is_null())
+        .filter(TicketRequest::Column::ValidFrom.is_null())
+        .filter(TicketRequest::Column::Schedule.is_null())
+        .filter(TicketRequest::Column::ResolvedAt.lt(grace_cutoff))
+        .exec(db)
+        .await?;
+
+    let expired = by_window.rows_affected + by_grace.rows_affected;
+    if expired > 0 {
+        info!("Expired {expired} unactivated ticket requests");
+    }
+    Ok(expired)
+}
+
 pub async fn list_ticket_requests(
     db: &sea_orm::DatabaseConnection,
     status_filter: Option<TicketRequestStatus>,
@@ -488,4 +735,518 @@ pub async fn list_ticket_requests(
     }
 
     Ok(query.all(db_conn).await?)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use std::sync::Arc;
+
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, Database, EntityTrait};
+    use time::{Duration, OffsetDateTime};
+    use warpgate_common::{
+        ScheduleDay, TargetHTTPOptions, TargetOptions, Tls, UserId, WeeklySchedule,
+    };
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::{Parameters, Target, Ticket, TicketRequest, User};
+
+    use super::*;
+    use crate::{ConfigProviderEnum, DatabaseConfigProvider};
+
+    async fn fixture() -> (
+        sea_orm::DatabaseConnection,
+        Arc<ConfigProviderEnum>,
+        UserId,
+        String,
+    ) {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        warpgate_db_migrations::migrate_database(&db).await.unwrap();
+        let mut policy: Parameters::ActiveModel =
+            Parameters::Entity::get(&db).await.unwrap().into();
+        policy.ticket_self_service_enabled = Set(true);
+        policy.ticket_auto_approve_existing_access = Set(false);
+        policy.ticket_request_show_all_targets = Set(true);
+        policy.ticket_approval_grace_seconds = Set(3600);
+        policy.ticket_max_duration_seconds = Set(Some(8 * 3600));
+        policy.ticket_max_schedule_span_seconds = Set(Some(14 * 24 * 3600));
+        policy.update(&db).await.unwrap();
+
+        let user_id = UserId(Uuid::new_v4());
+        User::ActiveModel {
+            id: Set(user_id),
+            username: Set("alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let options = TargetOptions::Http(TargetHTTPOptions {
+            url: "http://target".into(),
+            tls: Tls::default(),
+            headers: Default::default(),
+            external_host: None,
+        });
+        Target::ActiveModel {
+            id: Set(warpgate_common::TargetId(Uuid::new_v4())),
+            name: Set("web".into()),
+            description: Set(String::new()),
+            kind: Set(Target::TargetKind::Http),
+            options: Set(serde_json::to_value(&options).unwrap()),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            ticket_max_uses: Set(None),
+            require_approval: Set(false),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let config = Arc::new(DatabaseConfigProvider::new(&db).into());
+        (db, config, user_id, "web".into())
+    }
+
+    fn params(user_id: UserId, window: ResolvedWindow) -> CreateTicketRequestParams {
+        CreateTicketRequestParams {
+            user_id,
+            username: "alice".into(),
+            target_name: "web".into(),
+            duration_seconds: window.duration_seconds,
+            valid_from: window.valid_from,
+            valid_until: window.valid_until,
+            timezone: window.timezone,
+            schedule: window.schedule,
+            description: "maintenance".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn absolute_window_is_what_the_approver_stores_and_what_activation_mints() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() + Duration::hours(2);
+        let end = start + Duration::hours(1);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(end),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.request.status, TicketRequestStatus::Pending);
+        assert_eq!(created.request.valid_from, Some(start));
+        assert_eq!(created.request.valid_until, Some(end));
+        assert_eq!(created.request.timezone.as_deref(), Some("UTC"));
+
+        let approved = approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.valid_from, Some(start));
+        assert_eq!(approved.valid_until, Some(end));
+
+        let activated = activate_ticket_request(&db, approved.id, user_id)
+            .await
+            .unwrap();
+        let ticket = Ticket::Entity::find_by_id(activated.request.ticket_id.unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.valid_from, Some(start));
+        assert_eq!(ticket.expiry, Some(end));
+        assert!(ticket.schedule.is_none());
+    }
+
+    #[tokio::test]
+    async fn start_plus_duration_is_stored_as_an_absolute_end() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() + Duration::hours(3);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(3600),
+                valid_from: Some(start),
+                valid_until: None,
+                timezone: Some("Europe/Berlin".into()),
+                schedule: None,
+                description: "window".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created.request.valid_until,
+            Some(start + Duration::seconds(3600))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_longer_than_the_maximum_is_rejected() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() + Duration::hours(1);
+        let rejected = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(start + Duration::hours(9)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "too long".into(),
+            },
+        )
+        .await;
+        assert!(
+            rejected.is_err(),
+            "a window past the maximum must be rejected"
+        );
+        if let Err(error) = rejected {
+            assert!(error.to_string().contains("exceeds maximum"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unactivated_approval_expires_when_its_window_ends_and_cannot_be_activated() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() - Duration::hours(2);
+        let end = OffsetDateTime::now_utc() + Duration::seconds(2);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(end),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "short".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut row: TicketRequest::ActiveModel =
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        row.valid_until = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(1)));
+        row.update(&db).await.unwrap();
+
+        assert!(expire_lapsed_ticket_requests(&db).await.unwrap() >= 1);
+        let expired = TicketRequest::Entity::find_by_id(created.request.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, TicketRequestStatus::Expired);
+        assert!(
+            activate_ticket_request(&db, created.request.id, user_id)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn duration_only_approval_expires_after_the_grace_period() {
+        let (db, config, user_id, _) = fixture().await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "later".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(created.request.valid_until.is_none());
+        approve_ticket_request(&db, created.request.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 0);
+        let mut row: TicketRequest::ActiveModel =
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        row.resolved_at = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(3601)));
+        row.update(&db).await.unwrap();
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 1);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Expired
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_can_revoke_an_approved_request_before_activation() {
+        let (db, config, user_id, _) = fixture().await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            params(
+                user_id,
+                ResolvedWindow {
+                    valid_from: None,
+                    valid_until: None,
+                    duration_seconds: Some(600),
+                    timezone: None,
+                    schedule: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let revoked = revoke_ticket_request(
+            &db,
+            created.request.id,
+            Some(user_id),
+            Some("plans changed".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(revoked.status, TicketRequestStatus::Revoked);
+        assert_eq!(revoked.deny_reason.as_deref(), Some("plans changed"));
+        assert!(
+            revoke_ticket_request(&db, created.request.id, Some(user_id), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            activate_ticket_request(&db, created.request.id, user_id).await,
+            Err(ActivateTicketRequestError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn approving_after_the_window_is_rejected() {
+        let (db, config, user_id, _) = fixture().await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(OffsetDateTime::now_utc() - Duration::minutes(30)),
+                valid_until: Some(OffsetDateTime::now_utc() + Duration::minutes(30)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "soon".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let request_id = created.request.id;
+        let mut row: TicketRequest::ActiveModel = created.request.into();
+        row.valid_until = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(5)));
+        row.update(&db).await.unwrap();
+        let error = approve_ticket_request(&db, request_id, Some(user_id))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already ended"));
+    }
+
+    #[tokio::test]
+    async fn weekly_schedule_is_copied_onto_the_activated_ticket() {
+        let (db, config, user_id, _) = fixture().await;
+        let schedule = WeeklySchedule {
+            days: vec![
+                ScheduleDay::Mon,
+                ScheduleDay::Tue,
+                ScheduleDay::Wed,
+                ScheduleDay::Thu,
+                ScheduleDay::Fri,
+            ],
+            start: "9:00".into(),
+            end: "17:00".into(),
+            timezone: "Europe/Berlin".into(),
+        };
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: None,
+                valid_until: Some(OffsetDateTime::now_utc() + Duration::days(5)),
+                timezone: Some("Europe/Berlin".into()),
+                schedule: Some(schedule),
+                description: "business hours".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.request.schedule.as_ref().unwrap().start, "09:00");
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let activated = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .unwrap();
+        let ticket = Ticket::Entity::find_by_id(activated.request.ticket_id.unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = ticket.schedule.unwrap();
+        assert_eq!(stored.timezone, "Europe/Berlin");
+        assert_eq!(stored.start, "09:00");
+        assert!(stored.days.contains(&ScheduleDay::Fri));
+        assert!(!stored.days.contains(&ScheduleDay::Sat));
+    }
+
+    async fn set_grace(db: &sea_orm::DatabaseConnection, grace: i64) {
+        let mut policy: Parameters::ActiveModel = Parameters::Entity::get(db).await.unwrap().into();
+        policy.ticket_approval_grace_seconds = Set(grace);
+        policy.ticket_max_duration_seconds = Set(None);
+        policy.update(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_grace_does_not_panic_the_sweep_or_activation() {
+        let (db, config, user_id, _) = fixture().await;
+        set_grace(&db, i64::MAX).await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "huge grace".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 0);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Approved
+        );
+        assert!(
+            activate_ticket_request(&db, created.request.id, user_id)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_duration_is_rejected_at_activation() {
+        let (db, config, user_id, _) = fixture().await;
+        set_grace(&db, 3600).await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "huge duration".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut row: TicketRequest::ActiveModel =
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        row.requested_duration_seconds = Set(Some(i64::MAX));
+        row.update(&db).await.unwrap();
+        let rejected = activate_ticket_request(&db, created.request.id, user_id).await;
+        assert!(rejected.is_err());
+        if let Err(error) = rejected {
+            assert!(error.to_string().contains("out of range"));
+        }
+    }
 }

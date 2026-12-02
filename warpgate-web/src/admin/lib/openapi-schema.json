@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.31.0-18-ge419220fe-modified"
+    "version": "v0.31.1-1-g648b2185-modified"
   },
   "servers": [
     {
@@ -1129,6 +1129,58 @@
           }
         ],
         "operationId": "deny_ticket_request"
+      }
+    },
+    "/ticket-requests/{id}/revoke": {
+      "post": {
+        "summary": "Revoke an approval that has not been activated yet.",
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/DenyTicketRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRequest"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "revoke_ticket_request"
       }
     },
     "/ssh/known-hosts": {
@@ -6191,6 +6243,17 @@
             "type": "string",
             "format": "date-time"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA zone used to describe `valid_from` / `expiry`. Required with a schedule\nwhen it is not already on the schedule."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
           "number_of_uses": {
             "type": "integer",
             "format": "int16"
@@ -7318,6 +7381,18 @@
           "ticket_request_show_all_targets": {
             "type": "boolean"
           },
+          "ticket_approval_grace_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Between 60 seconds and 365 days.",
+            "maximum": 31536000.0,
+            "minimum": 60.0
+          },
+          "ticket_max_schedule_span_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 60.0
+          },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
           },
@@ -7478,6 +7553,7 @@
           "ticket_auto_approve_existing_access",
           "ticket_require_description",
           "ticket_request_show_all_targets",
+          "ticket_approval_grace_seconds",
           "target_click_action",
           "open_targets_in_new_tab",
           "show_session_menu",
@@ -7559,6 +7635,14 @@
           },
           "ticket_request_show_all_targets": {
             "type": "boolean"
+          },
+          "ticket_approval_grace_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ticket_max_schedule_span_seconds": {
+            "type": "integer",
+            "format": "int64"
           },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
@@ -8512,6 +8596,19 @@
           {
             "$ref": "#/components/schemas/SshTargetPublicKeyAuth"
           }
+        ]
+      },
+      "ScheduleDay": {
+        "type": "string",
+        "description": "Day of a weekly schedule. Stored and sent as a lowercase abbreviation.",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
         ]
       },
       "SecretBackend": {
@@ -9837,9 +9934,16 @@
           "self_service": {
             "type": "boolean"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
           "expiry": {
             "type": "string",
             "format": "date-time"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
           },
           "created": {
             "type": "string",
@@ -9900,6 +10004,20 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
           "description": {
             "type": "string"
           },
@@ -9935,7 +10053,9 @@
         "enum": [
           "Pending",
           "Approved",
-          "Denied"
+          "Denied",
+          "Revoked",
+          "Expired"
         ]
       },
       "Tls": {
@@ -10450,6 +10570,37 @@
         "properties": {
           "password": {
             "type": "string"
+          }
+        }
+      },
+      "WeeklySchedule": {
+        "type": "object",
+        "title": "WeeklySchedule",
+        "description": "Weekly civil-time window. `end` is exclusive and must be later the same day.",
+        "required": [
+          "days",
+          "start",
+          "end",
+          "timezone"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleDay"
+            }
+          },
+          "start": {
+            "type": "string",
+            "description": "`HH:MM`, 24-hour, local to [`Self::timezone`]."
+          },
+          "end": {
+            "type": "string",
+            "description": "`HH:MM`, 24-hour, exclusive, local to [`Self::timezone`]."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone, for example `Europe/Berlin`."
           }
         }
       },

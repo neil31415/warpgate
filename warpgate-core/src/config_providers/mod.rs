@@ -327,16 +327,56 @@ pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
     }
 }
 
+/// Result of presenting a ticket secret.
+#[allow(clippy::large_enum_variant)]
+pub enum TicketGrant {
+    Authorized(TargetAuthorization),
+    /// `message` is set only when the secret matched a ticket and the refusal
+    /// is safe to show its holder. Other refusals stay indistinguishable.
+    Denied {
+        message: Option<&'static str>,
+    },
+}
+
+impl TicketGrant {
+    pub fn authorized(self) -> Option<TargetAuthorization> {
+        match self {
+            Self::Authorized(authorization) => Some(authorization),
+            Self::Denied { .. } => None,
+        }
+    }
+}
+
 pub async fn authorize_and_spend_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
-) -> Result<Option<TargetAuthorization>, WarpgateError> {
+) -> Result<TicketGrant, WarpgateError> {
     match validate_ticket(db, login_protection, secret, remote_ip, protocol).await? {
-        Some(ticket) => ticket.spend(db).await,
-        None => Ok(None),
+        TicketCheck::Valid(ticket) => match ticket.spend(db).await? {
+            Some(authorization) => Ok(TicketGrant::Authorized(authorization)),
+            None => Ok(TicketGrant::Denied { message: None }),
+        },
+        TicketCheck::Denied { message } => Ok(TicketGrant::Denied { message }),
+    }
+}
+
+/// A ticket secret was checked. [`TicketCheck::Denied`] with a message is a
+/// valid credential used outside its window; without one, nothing was established.
+#[allow(clippy::large_enum_variant)]
+pub enum TicketCheck {
+    Valid(ValidatedTicket),
+    Denied { message: Option<&'static str> },
+}
+
+impl TicketCheck {
+    pub fn valid(self) -> Option<ValidatedTicket> {
+        match self {
+            Self::Valid(ticket) => Some(ticket),
+            Self::Denied { .. } => None,
+        }
     }
 }
 
@@ -388,14 +428,14 @@ pub async fn validate_ticket(
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
-) -> Result<Option<ValidatedTicket>, WarpgateError> {
+) -> Result<TicketCheck, WarpgateError> {
     // Spending a ticket is a login, so a blocked IP can't do it either. Checked ahead of the
     // lookup so a blocked caller can't use this as a ticket-existence oracle.
     if let Some(ip) = remote_ip
         && login_protection.check_ip_blocked(&ip).await?.is_some()
     {
         warn!("Ticket presented from a blocked IP: {ip}");
-        return Ok(None);
+        return Ok(TicketCheck::Denied { message: None });
     }
 
     let ticket = {
@@ -405,11 +445,15 @@ pub async fn validate_ticket(
             .await?
     };
     if let Some(ticket) = ticket {
-        if let Some(datetime) = ticket.expiry
-            && datetime < OffsetDateTime::now_utc()
-        {
-            warn!("Ticket has expired: {}", &ticket.id);
-            return Ok(None);
+        let now = OffsetDateTime::now_utc();
+        if let Some(denial) = ticket.access().denial(now) {
+            let message = denial.client_message();
+            if message.is_some() {
+                warn!(ticket_id = %ticket.id, "Ticket is outside its access window");
+            } else {
+                warn!("Ticket has expired: {}", &ticket.id);
+            }
+            return Ok(TicketCheck::Denied { message });
         }
 
         let Some(ticket_user) = e::User::Entity::find_by_id(ticket.user_id).one(db).await? else {
@@ -424,7 +468,7 @@ pub async fn validate_ticket(
         if !crate::auth_state_store::vet_credential_bearer(login_protection, &user, remote_ip)
             .await?
         {
-            return Ok(None);
+            return Ok(TicketCheck::Denied { message: None });
         }
 
         let Some(ticket_target) = e::Target::Entity::find_by_id(ticket.target_id)
@@ -432,7 +476,7 @@ pub async fn validate_ticket(
             .await?
         else {
             warn!("Ticket target not found: {}", &ticket.target_id);
-            return Ok(None);
+            return Ok(TicketCheck::Denied { message: None });
         };
 
         let target = Target::try_from(ticket_target)?;
@@ -444,7 +488,7 @@ pub async fn validate_ticket(
                 target.options.protocol(),
                 protocol
             );
-            return Ok(None);
+            return Ok(TicketCheck::Denied { message: None });
         }
 
         // A ticket binds user↔target directly and mints the proof without a
@@ -456,10 +500,10 @@ pub async fn validate_ticket(
                 "Ticket {} needs role access to its target, which its user no longer has",
                 &ticket.id
             );
-            return Ok(None);
+            return Ok(TicketCheck::Denied { message: None });
         }
 
-        Ok(Some(ValidatedTicket {
+        Ok(TicketCheck::Valid(ValidatedTicket {
             id: ticket.id,
             authorization: TargetAuthorization {
                 user_info: (&user).into(),
@@ -470,7 +514,7 @@ pub async fn validate_ticket(
         }))
     } else {
         warn!("Ticket not found");
-        Ok(None)
+        Ok(TicketCheck::Denied { message: None })
     }
 }
 
@@ -594,6 +638,7 @@ mod tests {
             origin: Set(e::Ticket::TicketOrigin::AdminIssued),
             expiry: Set(None),
             created: Set(OffsetDateTime::now_utc()),
+            ..Default::default()
         }
         .insert(&db)
         .await
@@ -622,7 +667,7 @@ mod tests {
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
                 .unwrap();
-        assert!(authorization.is_none());
+        assert!(authorization.authorized().is_none());
 
         let (db, login_protection, _target, ticket_id, secret) =
             ticket_fixture(true, Some(1)).await;
@@ -630,6 +675,7 @@ mod tests {
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
                 .unwrap()
+                .authorized()
                 .is_some()
         );
         assert_eq!(
@@ -654,10 +700,12 @@ mod tests {
         let first = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
             .await
             .unwrap()
+            .valid()
             .unwrap();
         let second = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
             .await
             .unwrap()
+            .valid()
             .unwrap();
         let (first, second) = tokio::join!(first.spend(&db), second.spend(&db));
         let authorizations: Vec<_> = [first.unwrap(), second.unwrap()]
@@ -678,7 +726,7 @@ mod tests {
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
                 .unwrap();
-        assert!(second.is_none());
+        assert!(second.authorized().is_none());
 
         assert_eq!(
             e::Ticket::Entity::find_by_id(ticket_id)
@@ -717,7 +765,7 @@ mod tests {
             .exec(&db)
             .await
             .unwrap();
-        assert!(validate().await.unwrap().is_none());
+        assert!(validate().await.unwrap().valid().is_none());
 
         let role_id = RoleId(Uuid::new_v4());
         e::Role::Entity::insert(e::Role::ActiveModel {
@@ -747,7 +795,7 @@ mod tests {
         .exec(&db)
         .await
         .unwrap();
-        assert!(validate().await.unwrap().is_some());
+        assert!(validate().await.unwrap().valid().is_some());
 
         e::UserRoleAssignment::Entity::update_many()
             .col_expr(
@@ -757,7 +805,129 @@ mod tests {
             .exec(&db)
             .await
             .unwrap();
-        assert!(validate().await.unwrap().is_none());
+        assert!(validate().await.unwrap().valid().is_none());
+    }
+
+    /// Outside a window the secret is still recognized, but no use is spent and
+    /// the client is told why. Every protocol goes through this function.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_ticket_outside_its_window_is_rejected_with_a_reason_and_keeps_its_uses() {
+        use sea_orm::sea_query::Expr;
+        use time::Duration;
+        use warpgate_common::{OUTSIDE_ALLOWED_ACCESS_WINDOW, ScheduleDay, WeeklySchedule};
+
+        let (db, login_protection, _target, ticket_id, secret) =
+            ticket_fixture(false, Some(2)).await;
+        let now = OffsetDateTime::now_utc();
+        e::Ticket::Entity::update_many()
+            .col_expr(
+                e::Ticket::Column::ValidFrom,
+                Expr::value(Some(now + Duration::hours(1))),
+            )
+            .col_expr(
+                e::Ticket::Column::Expiry,
+                Expr::value(Some(now + Duration::hours(2))),
+            )
+            .filter(e::Ticket::Column::Id.eq(ticket_id))
+            .exec(&db)
+            .await
+            .unwrap();
+
+        let denied = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                denied,
+                TicketCheck::Denied {
+                    message: Some(OUTSIDE_ALLOWED_ACCESS_WINDOW)
+                }
+            ),
+            "future window must not authenticate"
+        );
+        assert_eq!(
+            e::Ticket::Entity::find_by_id(ticket_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses_left,
+            Some(2)
+        );
+
+        // Move the window so it contains the present. The inclusive end itself is
+        // covered by the pure schedule tests; here the database round-trip matters.
+        let inside = OffsetDateTime::now_utc();
+        e::Ticket::Entity::update_many()
+            .col_expr(
+                e::Ticket::Column::ValidFrom,
+                Expr::value(Some(inside - Duration::minutes(5))),
+            )
+            .col_expr(
+                e::Ticket::Column::Expiry,
+                Expr::value(Some(inside + Duration::hours(1))),
+            )
+            .filter(e::Ticket::Column::Id.eq(ticket_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(
+            validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
+                .await
+                .unwrap()
+                .valid()
+                .is_some()
+        );
+
+        let schedule = WeeklySchedule {
+            days: vec![ScheduleDay::Mon],
+            start: "00:00".into(),
+            end: "00:01".into(),
+            timezone: "UTC".into(),
+        }
+        .canonical()
+        .unwrap();
+        e::Ticket::Entity::update_many()
+            .col_expr(
+                e::Ticket::Column::ValidFrom,
+                Expr::value(None::<OffsetDateTime>),
+            )
+            .col_expr(
+                e::Ticket::Column::Expiry,
+                Expr::value(Some(now + Duration::days(7))),
+            )
+            .col_expr(e::Ticket::Column::Schedule, Expr::value(Some(schedule)))
+            .filter(e::Ticket::Column::Id.eq(ticket_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        // One minute after midnight UTC is the only open minute. `now` is not that
+        // minute except during that single minute, which the assertion below allows.
+        let open = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .access()
+            .denial(OffsetDateTime::now_utc())
+            .is_none();
+        let check = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
+            .await
+            .unwrap();
+        if open {
+            assert!(check.valid().is_some());
+        } else {
+            assert!(
+                matches!(
+                    check,
+                    TicketCheck::Denied {
+                        message: Some(OUTSIDE_ALLOWED_ACCESS_WINDOW)
+                    }
+                ),
+                "schedule should be closed"
+            );
+        }
     }
 
     struct FixedPolicy(bool);

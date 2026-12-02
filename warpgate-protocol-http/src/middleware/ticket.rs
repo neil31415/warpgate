@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use poem::http::StatusCode;
 use poem::session::{Session, SessionStatus};
 use poem::web::{Data, FromRequest};
 use poem::{Endpoint, Middleware, Request};
@@ -12,7 +13,7 @@ use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
     SessionAuthorization, WARPGATE_AUTH_SCHEME, X_WARPGATE_TICKET, authorization_token,
 };
-use warpgate_core::authorize_and_spend_ticket;
+use warpgate_core::{TicketGrant, authorize_and_spend_ticket};
 use warpgate_db_entities::Ticket;
 
 use crate::common::{SessionExt, SessionRotation};
@@ -118,7 +119,7 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 let client_ip: Option<IpAddr> = get_client_ip(&req, ctx.services())
                     .await
                     .and_then(|s| s.parse().ok());
-                if let Some(authorization) = authorize_and_spend_ticket(
+                match authorize_and_spend_ticket(
                     &ctx.services().db,
                     &ctx.services().login_protection,
                     &ticket_secret,
@@ -127,15 +128,23 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 )
                 .await?
                 {
-                    session.set_auth(SessionAuthorization::Ticket {
-                        user_id: authorization.user_info().id,
-                        username: authorization.user_info().username.clone(),
-                        target_id: authorization.target().id,
-                        ticket_id: authorization.ticket_id(),
-                    });
-                    if !session_is_temporary {
-                        rotation = SessionRotation::for_request(&req).await?;
+                    TicketGrant::Authorized(authorization) => {
+                        session.set_auth(SessionAuthorization::Ticket {
+                            user_id: authorization.user_info().id,
+                            username: authorization.user_info().username.clone(),
+                            target_id: authorization.target().id,
+                            ticket_id: authorization.ticket_id(),
+                        });
+                        if !session_is_temporary {
+                            rotation = SessionRotation::for_request(&req).await?;
+                        }
                     }
+                    TicketGrant::Denied {
+                        message: Some(message),
+                    } => {
+                        return Err(poem::Error::from_string(message, StatusCode::FORBIDDEN));
+                    }
+                    TicketGrant::Denied { message: None } => {}
                 }
             }
         }

@@ -12,7 +12,7 @@ use sea_orm::{
 };
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, broadcast};
-use tracing::warn;
+use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::auth::{AuthState, CredentialKind};
 use warpgate_common::{
@@ -63,6 +63,19 @@ const APPROVAL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_CHANGE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 
 const TICKET_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Runs one sweep step on its own task. A panic is logged and swallowed so the
+/// loop that closes expired sessions keeps running.
+async fn sweep_step(
+    label: &'static str,
+    step: impl std::future::Future<Output = Result<(), WarpgateError>> + Send + 'static,
+) {
+    match tokio::spawn(step).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("{label} failed: {error}"),
+        Err(error) => error!("{label} panicked; continuing the sweep: {error}"),
+    }
+}
 
 impl Services {
     pub async fn close_sessions(&self, scope: SessionsFilter) -> Result<(), WarpgateError> {
@@ -136,6 +149,42 @@ impl Services {
         let ids = TargetSession::open_user_sessions_admitted_by_tickets(
             &self.db,
             Ticket::Column::Expiry.lt(OffsetDateTime::now_utc()),
+        )
+        .await?;
+        self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
+    /// Ends sessions whose ticket is inside its overall expiry but outside a
+    /// start time or weekly schedule. Same sweep as role-access expiry, so an
+    /// open session stops within one interval of the window closing.
+    pub async fn close_sessions_outside_ticket_windows(&self) -> Result<(), WarpgateError> {
+        use warpgate_common::AccessDenial;
+
+        let now = OffsetDateTime::now_utc();
+        let candidates = Ticket::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(Ticket::Column::ValidFrom.is_not_null())
+                    .add(Ticket::Column::Schedule.is_not_null()),
+            )
+            .all(&self.db)
+            .await?;
+        let closed: Vec<Uuid> = candidates
+            .iter()
+            .filter(|ticket| {
+                matches!(
+                    ticket.access().denial(now),
+                    Some(AccessDenial::OutsideWindow)
+                )
+            })
+            .map(|ticket| ticket.id)
+            .collect();
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let ids = TargetSession::open_user_sessions_admitted_by_tickets(
+            &self.db,
+            Ticket::Column::Id.is_in(closed),
         )
         .await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
@@ -289,12 +338,33 @@ impl Services {
                 let mut interval = tokio::time::interval(TICKET_EXPIRY_SWEEP_INTERVAL);
                 loop {
                     interval.tick().await;
-                    if let Err(error) = services.close_sessions_of_expired_tickets().await {
-                        warn!("Failed to close sessions of expired tickets: {error}");
-                    }
-                    if let Err(error) = services.close_sessions_without_role_access().await {
-                        warn!("Failed to close sessions without role access: {error}");
-                    }
+                    // Each step is its own task. A panic in one (a bad grace
+                    // value, a broken row) must not end the loop: that would
+                    // stop closing expired tickets and sessions that lost role access.
+                    sweep_step("close sessions of expired tickets", {
+                        let services = services.clone();
+                        async move { services.close_sessions_of_expired_tickets().await }
+                    })
+                    .await;
+                    sweep_step("close sessions outside ticket windows", {
+                        let services = services.clone();
+                        async move { services.close_sessions_outside_ticket_windows().await }
+                    })
+                    .await;
+                    sweep_step("expire lapsed ticket requests", {
+                        let db = services.db.clone();
+                        async move {
+                            crate::ticket_requests::expire_lapsed_ticket_requests(&db)
+                                .await
+                                .map(|_| ())
+                        }
+                    })
+                    .await;
+                    sweep_step("close sessions without role access", {
+                        let services = services.clone();
+                        async move { services.close_sessions_without_role_access().await }
+                    })
+                    .await;
                 }
             });
         }
@@ -438,5 +508,18 @@ impl Services {
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
         crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_sweep_step_does_not_escape() {
+        sweep_step("test", async {
+            panic!("boom");
+        })
+        .await;
     }
 }

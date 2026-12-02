@@ -143,10 +143,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> DbAuthTransport for PostgresSessi
     }
 
     async fn send_denied(&mut self) -> Result<(), PostgresError> {
+        self.send_denied_with_reason(None).await
+    }
+
+    async fn send_denied_with_reason(&mut self, reason: Option<&str>) -> Result<(), PostgresError> {
         let error_info = ErrorInfo::new(
             "FATAL".to_owned(),
             "28P01".to_owned(),
-            "Authentication failed".to_owned(),
+            reason.unwrap_or("Authentication failed").to_owned(),
         );
         self.stream
             .push(pgwire::messages::response::ErrorResponse::from(error_info))?;

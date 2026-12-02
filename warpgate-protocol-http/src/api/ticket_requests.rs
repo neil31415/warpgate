@@ -4,7 +4,9 @@ use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::{ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use warpgate_common::{Secret, Target as TargetConfig, TargetId, UserId, WarpgateError};
+use warpgate_common::{
+    Secret, Target as TargetConfig, TargetId, UserId, WarpgateError, WeeklySchedule,
+};
 use warpgate_common_http::SessionAuthorization;
 use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_common_http::errors::bad_request;
@@ -30,6 +32,11 @@ pub struct Api;
 struct CreateTicketRequestBody {
     target_name: String,
     duration_seconds: Option<i64>,
+    valid_from: Option<OffsetDateTime>,
+    valid_until: Option<OffsetDateTime>,
+    /// IANA zone the requester picked. Required with a window or schedule.
+    timezone: Option<String>,
+    schedule: Option<WeeklySchedule>,
     description: Option<String>,
 }
 
@@ -79,6 +86,10 @@ struct TicketRequestModel {
     pub target_id: TargetId,
     pub target_name: String,
     pub requested_duration_seconds: Option<i64>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub valid_until: Option<OffsetDateTime>,
+    pub timezone: Option<String>,
+    pub schedule: Option<WeeklySchedule>,
     pub description: String,
     pub status: warpgate_db_entities::TicketRequest::TicketRequestStatus,
     pub resolved_by_user_id: Option<UserId>,
@@ -94,7 +105,9 @@ struct MyTicketModel {
     pub target_name: String,
     pub description: String,
     pub uses_left: Option<i16>,
+    pub valid_from: Option<OffsetDateTime>,
     pub expiry: Option<OffsetDateTime>,
+    pub schedule: Option<WeeklySchedule>,
     pub created: OffsetDateTime,
 }
 
@@ -147,6 +160,8 @@ enum ActivateTicketRequestResponse {
     AlreadyActivated(Json<String>),
     #[oai(status = 410)]
     TargetGone(Json<String>),
+    #[oai(status = 400)]
+    Rejected(Json<String>),
 }
 
 #[derive(ApiResponse)]
@@ -198,6 +213,10 @@ impl Api {
                 username: user_model.username.clone(),
                 target_name,
                 duration_seconds: body.duration_seconds,
+                valid_from: body.valid_from,
+                valid_until: body.valid_until,
+                timezone: body.timezone.clone(),
+                schedule: body.schedule.clone(),
                 description: body.description.clone().unwrap_or_default(),
             },
         )
@@ -248,6 +267,10 @@ impl Api {
                 target_id: req.target_id,
                 target_name,
                 requested_duration_seconds: req.requested_duration_seconds,
+                valid_from: req.valid_from,
+                valid_until: req.valid_until,
+                timezone: req.timezone,
+                schedule: req.schedule,
                 description: req.description,
                 status: req.status,
                 resolved_by_user_id: req.resolved_by_user_id,
@@ -318,6 +341,9 @@ impl Api {
                     "The target no longer exists".into(),
                 )))
             }
+            Err(ActivateTicketRequestError::Rejected(message)) => {
+                Ok(ActivateTicketRequestResponse::Rejected(Json(message)))
+            }
             Err(ActivateTicketRequestError::Internal(e)) => Err(e),
         }
     }
@@ -351,7 +377,9 @@ impl Api {
                 target_name,
                 description: ticket.description,
                 uses_left: ticket.uses_left,
+                valid_from: ticket.valid_from,
                 expiry: ticket.expiry,
+                schedule: ticket.schedule,
                 created: ticket.created,
             });
         }

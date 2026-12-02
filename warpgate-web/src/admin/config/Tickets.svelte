@@ -19,6 +19,7 @@
     import Loadable from 'common/Loadable.svelte'
     import OnboardingHint from 'common/OnboardingHint.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
+    import TicketWindowSummary from 'common/TicketWindowSummary.svelte'
     import { statusColor, statusIcon } from 'common/ticketRequestStatus'
     import Fa from 'svelte-fa'
     import { link } from 'svelte-spa-router'
@@ -61,6 +62,18 @@
     }
 
     const initPromise = load()
+
+    async function revokeRequest(request: TicketRequest) {
+        try {
+            await api.revokeTicketRequest({
+                id: request.id,
+                denyTicketRequestBody: { reason: 'revoked by admin' },
+            })
+            await loadRequests()
+        } catch (err) {
+            error = await stringifyError(err)
+        }
+    }
 
     async function deleteTicket(ticket: Ticket) {
         try {
@@ -134,6 +147,12 @@
                                         {ticket.description}
                                     </small>
                                 {/if}
+                                <TicketWindowSummary
+                                    validFrom={ticket.validFrom}
+                                    validUntil={ticket.expiry}
+                                    schedule={ticket.schedule}
+                                    timezone={ticket.schedule?.timezone}
+                                />
                                 {#if ticket.expiry}
                                     <small
                                         class="text-muted d-flex align-items-center gap-2"
@@ -210,6 +229,12 @@
                         <option value={TicketRequestStatus.Denied}>
                             Denied
                         </option>
+                        <option value={TicketRequestStatus.Revoked}>
+                            Revoked
+                        </option>
+                        <option value={TicketRequestStatus.Expired}>
+                            Expired
+                        </option>
                     </select>
                 </FormGroup>
             </h5>
@@ -234,7 +259,16 @@
                                         >{request.description}</small
                                     >
                                 {/if}
-                                {#if request.requestedDurationSeconds}
+                                <TicketWindowSummary
+                                    validFrom={request.validFrom}
+                                    validUntil={request.validUntil}
+                                    timezone={request.timezone}
+                                    schedule={request.schedule}
+                                    durationSeconds={request.requestedDurationSeconds}
+                                />
+                                {#if request.requestedDurationSeconds &&
+                                    !request.validUntil &&
+                                    !request.schedule}
                                     <small class="d-block text-muted">
                                         Duration:
                                         {formatDurationAsHumantime(
@@ -247,7 +281,13 @@
                                         {request.status ===
                                         TicketRequestStatus.Approved
                                             ? 'Approved'
-                                            : 'Denied'}
+                                            : request.status ===
+                                                TicketRequestStatus.Revoked
+                                              ? 'Revoked'
+                                              : request.status ===
+                                                  TicketRequestStatus.Expired
+                                                ? 'Expired'
+                                                : 'Denied'}
                                         by
                                         {request.resolvedByUsername ??
                                             request.resolvedByUserId}
@@ -259,6 +299,13 @@
                                     <small class="d-block text-info">
                                         Awaiting user activation
                                     </small>
+                                    <Button
+                                        color="link"
+                                        class="p-0"
+                                        onclick={() => revokeRequest(request)}
+                                    >
+                                        Revoke
+                                    </Button>
                                 {/if}
                                 {#if request.denyReason}
                                     <small class="d-block text-danger">

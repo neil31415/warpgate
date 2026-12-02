@@ -260,8 +260,34 @@
                         }}
                     />
                     <HelpText>
-                        Global default. Can be overridden per target. Examples:
-                        30m, 8h, 1d, 2h30m.
+                        Global default. Can be overridden per target. Applies to
+                        a ticket's length and to each day of a weekly schedule.
+                        Examples: 30m, 8h, 1d, 2h30m.
+                    </HelpText>
+
+                    <DurationInput
+                        label="Approval grace period"
+                        seconds={parameters.ticketApprovalGraceSeconds}
+                        onChange={v => {
+                            parameters.ticketApprovalGraceSeconds = v ?? 86400
+                        }}
+                    />
+                    <HelpText>
+                        How long an approved request with no start time can wait
+                        before the user activates it. Minimum one minute.
+                        Default is 24h.
+                    </HelpText>
+
+                    <DurationInput
+                        label="Max weekly schedule length (blank = unlimited)"
+                        seconds={parameters.ticketMaxScheduleSpanSeconds}
+                        onChange={v => {
+                            parameters.ticketMaxScheduleSpanSeconds = v
+                        }}
+                    />
+                    <HelpText>
+                        Longest span from a schedule's start to its overall end.
+                        Default is 90 days.
                     </HelpText>
 
                     <FormGroup

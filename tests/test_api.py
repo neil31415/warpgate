@@ -947,6 +947,15 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         expected_statuses={200, 404},
     ),
     AdminApiTestCase(
+        id="revoke_ticket_request",
+        permission="ticket_requests_manage",
+        call=lambda api, r: api.revoke_ticket_request_with_http_info(
+            r["ticket_request_id"],
+            sdk.DenyTicketRequestBody(reason="test"),
+        ),
+        expected_statuses={200, 404},
+    ),
+    AdminApiTestCase(
         id="check_ssh_host_key",
         permission="targets_edit",
         call=lambda api, r: api.check_ssh_host_key_with_http_info(

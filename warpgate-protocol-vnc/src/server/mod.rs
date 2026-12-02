@@ -199,9 +199,10 @@ async fn negotiate_and_authorize(
     )
     .await
     {
-        Ok(DesktopAuthOutcome::Failed) => {
-            warn!("Authentication failed");
-            server_write_security_result(&mut viewer, false, "Authentication failed")
+        Ok(DesktopAuthOutcome::Failed { message }) => {
+            let text = message.unwrap_or("Authentication failed");
+            warn!(reason = text, "Authentication failed");
+            server_write_security_result(&mut viewer, false, text)
                 .await
                 .ok();
             return Ok(None);
@@ -268,7 +269,7 @@ async fn negotiate_and_authorize(
             authorization
         }
         // Already handled before the security handshake above.
-        DesktopAuthOutcome::Failed => return Ok(None),
+        DesktopAuthOutcome::Failed { .. } => return Ok(None),
     };
 
     // The viewer is held under the hold screen for the whole gate: VNC only paints when

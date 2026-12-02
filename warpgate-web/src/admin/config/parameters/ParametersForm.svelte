@@ -68,6 +68,8 @@
                     parameters.rateLimitBytesPerSecond ?? null,
                 ticketMaxDurationSeconds:
                     parameters.ticketMaxDurationSeconds ?? null,
+                ticketMaxScheduleSpanSeconds:
+                    parameters.ticketMaxScheduleSpanSeconds ?? null,
                 ticketMaxUses: parameters.ticketMaxUses ?? null,
                 maxApiTokenDurationSeconds:
                     parameters.maxApiTokenDurationSeconds ?? null,

@@ -7,7 +7,10 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, ModelTrait, QueryFilte
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
-use warpgate_common::{AdminPermission, TargetId, UserId, WarpgateError};
+use warpgate_common::{
+    AccessWindowInput, AdminPermission, TargetId, UserId, WarpgateError, WeeklySchedule,
+    WindowLimits, WindowPolicy, resolve_access_window,
+};
 use warpgate_common_http::auth::web_reauth_required;
 use warpgate_common_http::errors::bad_request;
 use warpgate_core::logging::AuditEvent;
@@ -28,7 +31,9 @@ pub struct TicketModel {
     pub target: String,
     pub uses_left: Option<i16>,
     pub self_service: bool,
+    pub valid_from: Option<OffsetDateTime>,
     pub expiry: Option<OffsetDateTime>,
+    pub schedule: Option<WeeklySchedule>,
     pub created: OffsetDateTime,
 }
 
@@ -56,7 +61,9 @@ impl TicketModel {
             target_id: ticket.target_id,
             target: target.name,
             uses_left: ticket.uses_left,
+            valid_from: ticket.valid_from,
             expiry: ticket.expiry,
+            schedule: ticket.schedule,
             created: ticket.created,
             self_service: ticket.origin.is_self_service(),
         })
@@ -76,6 +83,11 @@ struct CreateTicketRequest {
     target_id: Option<TargetId>,
     target_name: Option<String>,
     expiry: Option<OffsetDateTime>,
+    valid_from: Option<OffsetDateTime>,
+    /// IANA zone used to describe `valid_from` / `expiry`. Required with a schedule
+    /// when it is not already on the schedule.
+    timezone: Option<String>,
+    schedule: Option<WeeklySchedule>,
     number_of_uses: Option<i16>,
     description: Option<String>,
 }
@@ -170,6 +182,30 @@ impl Api {
             return Ok(CreateTicketResponse::NotFound);
         };
 
+        let policy = warpgate_db_entities::Parameters::Entity::get(db).await?;
+        let max_duration = target
+            .ticket_max_duration_seconds
+            .or(policy.ticket_max_duration_seconds);
+        let max_span = policy.ticket_max_schedule_span_seconds;
+        let window = match resolve_access_window(
+            AccessWindowInput {
+                valid_from: body.valid_from,
+                valid_until: body.expiry,
+                duration_seconds: None,
+                timezone: body.timezone.clone(),
+                schedule: body.schedule.clone(),
+            },
+            WindowPolicy::Admin,
+            WindowLimits {
+                max_duration_seconds: max_duration,
+                max_schedule_span_seconds: max_span,
+            },
+            OffsetDateTime::now_utc(),
+        ) {
+            Ok(window) => window,
+            Err(message) => return Ok(CreateTicketResponse::BadRequest(bad_request(message))),
+        };
+
         let secret = generate_ticket_secret();
         let values = Ticket::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -177,7 +213,9 @@ impl Api {
             user_id: Set(user.id),
             target_id: Set(target.id),
             created: Set(OffsetDateTime::now_utc()),
-            expiry: Set(body.expiry),
+            expiry: Set(window.valid_until),
+            valid_from: Set(window.valid_from),
+            schedule: Set(window.schedule),
             uses_left: Set(body.number_of_uses),
             description: Set(body.description.clone().unwrap_or_default()),
             origin: Set(Ticket::TicketOrigin::AdminIssued),
