@@ -358,6 +358,71 @@ async fn insert_self_service_ticket(
     Ok((ticket_id, secret))
 }
 
+#[derive(Debug)]
+enum ClosedWindowResolution {
+    /// The window is still open, or the request has no absolute end.
+    Open,
+    /// The row is no longer pending, and it is not expired. Do not approve it.
+    NotPending,
+}
+
+/// If `request`'s absolute window has ended, mark that pending row expired and
+/// record the approving admin (`resolved_by_user_id`, `resolved_at`), the same
+/// columns a normal approve or deny fills in. The sweep has no actor and leaves
+/// those columns untouched; this does not change that.
+///
+/// The update matches `status = Pending` only, like revoke, so a concurrent
+/// approve, deny, or sweep is not overwritten. A lost race writes nothing.
+async fn expire_pending_request_past_its_window(
+    db: &impl ConnectionTrait,
+    request: &TicketRequest::Model,
+    admin_user_id: Option<UserId>,
+    now: OffsetDateTime,
+) -> Result<ClosedWindowResolution, WarpgateError> {
+    let Some(until) = request.valid_until else {
+        return Ok(ClosedWindowResolution::Open);
+    };
+    if until >= now {
+        return Ok(ClosedWindowResolution::Open);
+    }
+
+    let updated = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Expired),
+        )
+        .col_expr(
+            TicketRequest::Column::ResolvedByUserId,
+            Expr::value(admin_user_id),
+        )
+        .col_expr(TicketRequest::Column::ResolvedAt, Expr::value(now))
+        .filter(TicketRequest::Column::Id.eq(request.id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
+        .exec(db)
+        .await?;
+    if updated.rows_affected == 0 {
+        let current = TicketRequest::Entity::find_by_id(request.id)
+            .one(db)
+            .await?;
+        // Still pending means the conditional update did not land; do not fall
+        // through and approve a window that has already ended. Already expired
+        // means a sweep or another approve closed it. Leave that row alone.
+        let ended = current.is_some_and(|row| {
+            matches!(
+                row.status,
+                TicketRequestStatus::Pending | TicketRequestStatus::Expired
+            )
+        });
+        if !ended {
+            return Ok(ClosedWindowResolution::NotPending);
+        }
+    }
+
+    Err(WarpgateError::InvalidRequest(
+        "the access window has already ended".into(),
+    ))
+}
+
 pub async fn approve_ticket_request(
     db: &sea_orm::DatabaseConnection,
     request_id: Uuid,
@@ -395,15 +460,11 @@ pub async fn approve_ticket_request(
     // already closed is expired here, not only by the sweep, so it cannot be
     // approved into a credential that activation would then have to reject.
     let now = OffsetDateTime::now_utc();
-    if let Some(until) = request.valid_until
-        && until < now
-    {
-        let mut active: TicketRequest::ActiveModel = request.into();
-        active.status = Set(TicketRequestStatus::Expired);
-        active.update(db_conn).await?;
-        return Err(WarpgateError::InvalidRequest(
-            "the access window has already ended".into(),
-        ));
+    if matches!(
+        expire_pending_request_past_its_window(db_conn, &request, admin_user_id, now).await?,
+        ClosedWindowResolution::NotPending
+    ) {
+        return Ok(None);
     }
 
     let mut active: TicketRequest::ActiveModel = request.into();
@@ -1107,25 +1168,140 @@ mod tests {
         let mut row: TicketRequest::ActiveModel = created.request.into();
         row.valid_until = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(5)));
         row.update(&db).await.unwrap();
-        let error = approve_ticket_request(&db, request_id, Some(user_id))
+        let admin_id = UserId(Uuid::new_v4());
+        let error = approve_ticket_request(&db, request_id, Some(admin_id))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("already ended"));
-        assert_eq!(
-            TicketRequest::Entity::find_by_id(request_id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            TicketRequestStatus::Expired
-        );
+        let stored = TicketRequest::Entity::find_by_id(request_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, TicketRequestStatus::Expired);
+        assert_eq!(stored.resolved_by_user_id, Some(admin_id));
+        let resolved_at = stored.resolved_at.unwrap();
+        let now = OffsetDateTime::now_utc();
+        assert!(resolved_at <= now + Duration::seconds(2));
+        assert!(resolved_at >= now - Duration::seconds(30));
+        assert!(stored.deny_reason.is_none());
         assert!(
-            approve_ticket_request(&db, request_id, Some(user_id))
+            approve_ticket_request(&db, request_id, Some(admin_id))
                 .await
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn closed_pending_request() -> (sea_orm::DatabaseConnection, UserId, TicketRequest::Model)
+    {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() - Duration::minutes(30);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            params(
+                user_id,
+                ResolvedWindow {
+                    valid_from: Some(start),
+                    valid_until: Some(start + Duration::hours(1)),
+                    duration_seconds: None,
+                    timezone: Some("UTC".into()),
+                    schedule: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let mut row: TicketRequest::ActiveModel = created.request.into();
+        row.valid_until = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(5)));
+        let pending = row.update(&db).await.unwrap();
+        (db, user_id, pending)
+    }
+
+    async fn assert_unchanged(db: &sea_orm::DatabaseConnection, before: TicketRequest::Model) {
+        let after = TicketRequest::Entity::find_by_id(before.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn auto_expire_records_the_time_when_the_approver_has_no_user_id() {
+        // The admin token has no user id. The row is still resolved, with no resolver.
+        let (db, _user_id, pending) = closed_pending_request().await;
+        let error = approve_ticket_request(&db, pending.id, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already ended"));
+        let stored = TicketRequest::Entity::find_by_id(pending.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, TicketRequestStatus::Expired);
+        assert!(stored.resolved_by_user_id.is_none());
+        assert!(stored.resolved_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn auto_expire_does_not_overwrite_a_row_that_left_pending() {
+        // The snapshot is what approve already loaded. The row then leaves
+        // Pending, as a concurrent approve or deny would, before the write.
+        for status in [TicketRequestStatus::Denied, TicketRequestStatus::Approved] {
+            let (db, user_id, pending) = closed_pending_request().await;
+            let other = UserId(Uuid::new_v4());
+            let mut resolved: TicketRequest::ActiveModel = pending.clone().into();
+            resolved.status = Set(status);
+            resolved.resolved_by_user_id = Set(Some(other));
+            resolved.resolved_at = Set(Some(OffsetDateTime::now_utc() - Duration::minutes(2)));
+            resolved.deny_reason = Set(Some("kept".into()));
+            resolved.update(&db).await.unwrap();
+            let before = TicketRequest::Entity::find_by_id(pending.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let outcome = expire_pending_request_past_its_window(
+                &db,
+                &pending,
+                Some(user_id),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, ClosedWindowResolution::NotPending));
+            assert_unchanged(&db, before).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_expire_does_not_restamp_a_row_the_sweep_already_expired() {
+        let (db, user_id, pending) = closed_pending_request().await;
+        let mut expired: TicketRequest::ActiveModel = pending.clone().into();
+        expired.status = Set(TicketRequestStatus::Expired);
+        expired.update(&db).await.unwrap();
+        let before = TicketRequest::Entity::find_by_id(pending.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.resolved_by_user_id.is_none());
+        assert!(before.resolved_at.is_none());
+
+        let error = expire_pending_request_past_its_window(
+            &db,
+            &pending,
+            Some(user_id),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("already ended"));
+        assert_unchanged(&db, before).await;
     }
 
     #[tokio::test]
