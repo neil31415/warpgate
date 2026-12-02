@@ -369,8 +369,12 @@ async fn control_loop(
                             }
                         }
                     }
-                    Ok(DesktopAuthOutcome::Failed) => {
-                        warn!("Authentication failed");
+                    Ok(DesktopAuthOutcome::Failed { reason }) => {
+                        if let Some(reason) = reason {
+                            warn!(reason, "Authentication failed");
+                        } else {
+                            warn!("Authentication failed");
+                        }
                         let _ = reply.send(AuthVerdict::Deny);
                     }
                     Err(error) => {

@@ -3,7 +3,7 @@ use sea_orm::sea_query::ExprTrait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::hash_secret;
-use warpgate_common::{Secret, TargetId, UserId, WarpgateError};
+use warpgate_common::{RoleId, Secret, TargetId, UserId, WarpgateError, WeeklySchedule};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
@@ -37,6 +37,13 @@ pub struct Model {
     pub uses_left: Option<i16>,
     pub origin: TicketOrigin,
     pub expiry: Option<OffsetDateTime>,
+    /// Not usable before this instant. `None` means the ticket is usable as soon as it exists.
+    pub valid_from: Option<OffsetDateTime>,
+    /// Weekly civil-time filter. `None` means the absolute range is the whole window.
+    #[sea_orm(column_type = "Json", nullable)]
+    pub schedule: Option<WeeklySchedule>,
+    /// When set, the bound user must currently hold this role and the role must grant the target.
+    pub role_id: Option<RoleId>,
     pub created: OffsetDateTime,
 }
 
@@ -56,6 +63,12 @@ pub enum Relation {
         to = "super::Target::Column::Id"
     )]
     Target,
+    #[sea_orm(
+        belongs_to = "super::Role::Entity",
+        from = "Column::RoleId",
+        to = "super::Role::Column::Id"
+    )]
+    Role,
 }
 
 impl Related<super::User::Entity> for Entity {

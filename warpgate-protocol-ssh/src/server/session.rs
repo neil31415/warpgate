@@ -37,7 +37,7 @@ use warpgate_core::recordings::{
     TrafficRecorder,
 };
 use warpgate_core::{
-    AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
+    AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, SpentTicket,
     TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_and_spend_ticket,
     authorize_for_target, authorize_for_target_by_name,
 };
@@ -2615,7 +2615,7 @@ impl ServerSession {
                 )
                 .await?
                 {
-                    Some(authorization) => {
+                    SpentTicket::Authorized(authorization) => {
                         info!(
                             "Authorized for {} with a ticket",
                             authorization.target().name
@@ -2626,7 +2626,12 @@ impl ServerSession {
 
                         Ok(AuthResult::Accepted { user_info })
                     }
-                    None => Ok(AuthResult::Rejected),
+                    SpentTicket::Denied(denial) => {
+                        if let Some(reason) = denial.client_reason() {
+                            warn!(reason, "SSH ticket authentication rejected");
+                        }
+                        Ok(AuthResult::Rejected)
+                    }
                 }
             }
         }

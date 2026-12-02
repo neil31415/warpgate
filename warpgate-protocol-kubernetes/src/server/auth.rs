@@ -139,7 +139,7 @@ pub async fn authenticate_kubernetes_user(
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
     let identity = if let Some(secret) = ticket_secret {
-        validate_ticket(
+        match validate_ticket(
             &services.db,
             &services.login_protection,
             &Secret::new(secret.to_owned()),
@@ -147,7 +147,18 @@ pub async fn authenticate_kubernetes_user(
             crate::PROTOCOL_NAME,
         )
         .await?
-        .map(KubernetesIdentity::Ticket)
+        {
+            Ok(ticket) => Some(KubernetesIdentity::Ticket(ticket)),
+            Err(denial) => {
+                if let Some(reason) = denial.client_reason() {
+                    return Err(poem::Error::from_string(
+                        reason,
+                        poem::http::StatusCode::FORBIDDEN,
+                    ));
+                }
+                None
+            }
+        }
     } else {
         authenticate(req, services).await?
     };

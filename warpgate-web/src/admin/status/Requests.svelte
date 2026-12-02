@@ -24,6 +24,7 @@
         type TicketRequest,
     } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
+    import AccessWindowSummary from 'common/AccessWindowSummary.svelte'
     import AsyncButton from 'common/AsyncButton.svelte'
     import {
         loadPendingRequests,
@@ -35,6 +36,7 @@
     import { errorStatus, stringifyError } from 'common/errors'
     import OnboardingHint from 'common/OnboardingHint.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
+    import { serverInfo } from 'gateway/lib/store'
     import Fa from 'svelte-fa'
 
     // One inbox entry, whichever kind of request produced it. `at` is the
@@ -315,17 +317,22 @@
                                 </strong>
                             </div>
                             <div class="small text-muted">
-                                {#if entry.ticket.requestedDurationSeconds}
-                                    valid for
-                                    {formatDurationAsHumantime(
-                                        entry.ticket.requestedDurationSeconds,
-                                    )}
-                                    ·
-                                {/if}
                                 <RelativeDate date={entry.ticket.created} />
                                 {#if entry.ticket.description}
                                     <div>{entry.ticket.description}</div>
                                 {/if}
+                                {#if entry.ticket.roleName}
+                                    <div>Role: {entry.ticket.roleName}</div>
+                                {/if}
+                                <AccessWindowSummary
+                                    validFrom={entry.ticket.validFrom}
+                                    validUntil={entry.ticket.validUntil}
+                                    durationSeconds={entry.ticket
+                                        .requestedDurationSeconds}
+                                    timezone={entry.ticket.timezone}
+                                    schedule={entry.ticket.schedule}
+                                    graceSeconds={$serverInfo?.ticketActivationGracePeriodSeconds}
+                                />
                             </div>
                         </div>
 

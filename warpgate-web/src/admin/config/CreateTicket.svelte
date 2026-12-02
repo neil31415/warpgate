@@ -2,14 +2,17 @@
     import { Alert, FormGroup } from '@sveltestrap/sveltestrap'
     import {
         api,
+        type Role,
         type Target,
         type TicketAndSecret,
         type User,
     } from 'admin/lib/api'
     import AsyncButton from 'common/AsyncButton.svelte'
+    import { browserTimeZone, type WeekdayId } from 'common/accessWindow'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import { stringifyError } from 'common/errors'
     import { handleReauthError } from 'common/reauth'
+    import ScheduleEditor from 'common/ScheduleEditor.svelte'
     import { TargetKind } from 'gateway/lib/api'
     import { link } from 'svelte-spa-router'
     import { firstBy } from 'thenby'
@@ -20,14 +23,23 @@
     let selectedTarget: Target | undefined = $state()
     let selectedUser: User | undefined = $state()
     let selectedExpiry: string | undefined = $state()
+    let selectedStart: string | undefined = $state()
     let selectedNumberOfUses: number | undefined = $state()
+    let roles: Role[] | undefined = $state()
+    let selectedRole: Role | undefined = $state()
+    let useSchedule = $state(false)
+    let scheduleDays = $state<WeekdayId[]>(['mon', 'tue', 'wed', 'thu', 'fri'])
+    let scheduleFrom = $state('09:30')
+    let scheduleTo = $state('18:00')
+    let scheduleZone = $state(browserTimeZone())
     let result: TicketAndSecret | undefined = $state()
     let selectedDescription: string = $state('')
 
     async function load() {
-        ;[targets, users] = await Promise.all([
+        ;[targets, users, roles] = await Promise.all([
             api.getTargets(),
             api.getUsers(),
+            api.getRoles(),
         ])
         targets.sort(firstBy('name'))
         users.sort(firstBy('username'))
@@ -49,6 +61,18 @@
                     expiry: selectedExpiry
                         ? new Date(selectedExpiry)
                         : undefined,
+                    validFrom: selectedStart
+                        ? new Date(selectedStart)
+                        : undefined,
+                    schedule: useSchedule
+                        ? {
+                              days: scheduleDays,
+                              from: scheduleFrom,
+                              to: scheduleTo,
+                              timezone: scheduleZone.trim(),
+                          }
+                        : undefined,
+                    roleId: selectedRole?.id,
                     numberOfUses: selectedNumberOfUses,
                     description: selectedDescription,
                 },
@@ -133,6 +157,14 @@
                 >
             </FormGroup>
 
+            <FormGroup floating label="Starts (optional)">
+                <input
+                    type="datetime-local"
+                    bind:value={selectedStart}
+                    class="form-control"
+                >
+            </FormGroup>
+
             <FormGroup floating label="Expiry (optional)">
                 <input
                     type="datetime-local"
@@ -140,6 +172,34 @@
                     class="form-control"
                 >
             </FormGroup>
+
+            {#if roles?.length}
+                <FormGroup floating label="Limit to role (optional)">
+                    <select bind:value={selectedRole} class="form-control">
+                        <option value={undefined}>No role limit</option>
+                        {#each roles as role (role.id)}
+                            <option value={role}>{role.name}</option>
+                        {/each}
+                    </select>
+                </FormGroup>
+            {/if}
+
+            <label class="d-flex align-items-center gap-2 mb-3">
+                <input type="checkbox" bind:checked={useSchedule}>
+                Weekly schedule
+            </label>
+            {#if useSchedule}
+                <ScheduleEditor
+                    bind:days={scheduleDays}
+                    bind:from={scheduleFrom}
+                    bind:to={scheduleTo}
+                    bind:timezone={scheduleZone}
+                />
+                <small class="d-block text-muted mb-3">
+                    Connections outside the schedule are rejected. The expiry
+                    above is the overall end and is required.
+                </small>
+            {/if}
 
             <FormGroup floating label="Number of uses (optional)">
                 <input

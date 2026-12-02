@@ -17,7 +17,7 @@ use warpgate_common::auth::{
 use warpgate_common::helpers::hash::{hash_secret, verify_password_hash};
 use warpgate_common::helpers::otp::verify_totp;
 use warpgate_common::{
-    Protocol, Target, TargetId, User, UserAuthCredential, UserId, UserPublicKeyCredential,
+    Protocol, RoleId, Target, TargetId, User, UserAuthCredential, UserId, UserPublicKeyCredential,
     UserRequireCredentialsPolicy, UserSsoCredential, WarpgateError,
 };
 use warpgate_db_entities as entities;
@@ -85,6 +85,39 @@ pub(super) async fn has_role_access(
                 entities::TargetRoleAssignment::Column::TargetId,
             ))
             .eq(target_id),
+        )
+        .exists(db)
+        .await
+}
+
+/// Whether `role_id` is an active assignment of `user_id` that grants `target_id`.
+pub(super) async fn has_specific_role_access(
+    db: &DatabaseConnection,
+    user_id: UserId,
+    target_id: TargetId,
+    role_id: RoleId,
+) -> Result<bool, WarpgateError> {
+    active_role_assignment_query()
+        .and_where(
+            Expr::col((
+                entities::UserRoleAssignment::Entity,
+                entities::UserRoleAssignment::Column::UserId,
+            ))
+            .eq(user_id),
+        )
+        .and_where(
+            Expr::col((
+                entities::TargetRoleAssignment::Entity,
+                entities::TargetRoleAssignment::Column::TargetId,
+            ))
+            .eq(target_id),
+        )
+        .and_where(
+            Expr::col((
+                entities::UserRoleAssignment::Entity,
+                entities::UserRoleAssignment::Column::RoleId,
+            ))
+            .eq(role_id),
         )
         .exists(db)
         .await

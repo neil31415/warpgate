@@ -140,6 +140,8 @@ pub struct Info {
     ticket_max_uses: Option<i16>,
     ticket_require_description: bool,
     ticket_request_show_all_targets: bool,
+    ticket_activation_grace_period_seconds: i64,
+    ticket_max_schedule_length_seconds: i64,
     target_click_action: Parameters::TargetClickAction,
     open_targets_in_new_tab: Parameters::OpenTargetsInNewTabMode,
     max_api_token_duration_seconds: Option<i64>,
@@ -406,6 +408,9 @@ impl Api {
             ticket_max_uses: parameters.ticket_max_uses,
             ticket_require_description: parameters.ticket_require_description,
             ticket_request_show_all_targets: parameters.ticket_request_show_all_targets,
+            ticket_activation_grace_period_seconds: parameters
+                .ticket_activation_grace_period_seconds,
+            ticket_max_schedule_length_seconds: parameters.ticket_max_schedule_length_seconds,
             target_click_action: parameters.target_click_action,
             open_targets_in_new_tab: parameters.open_targets_in_new_tab,
             max_api_token_duration_seconds: parameters.max_api_token_duration_seconds,

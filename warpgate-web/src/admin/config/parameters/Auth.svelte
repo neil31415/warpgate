@@ -260,8 +260,39 @@
                         }}
                     />
                     <HelpText>
-                        Global default. Can be overridden per target. Examples:
-                        30m, 8h, 1d, 2h30m.
+                        Caps a one-time window and each day of a weekly
+                        schedule. Global default, overridable per target.
+                        Examples: 30m, 8h, 1d, 2h30m. A recurring schedule's
+                        overall length uses the setting below.
+                    </HelpText>
+
+                    <DurationInput
+                        label="Activation grace period"
+                        seconds={parameters.ticketActivationGracePeriodSeconds}
+                        onChange={v => {
+                            if (v != null) {
+                                parameters.ticketActivationGracePeriodSeconds =
+                                    v
+                            }
+                        }}
+                    />
+                    <HelpText>
+                        How long an approved request with no start time can wait
+                        to be activated. Default is 24 hours.
+                    </HelpText>
+
+                    <DurationInput
+                        label="Maximum recurring schedule length"
+                        seconds={parameters.ticketMaxScheduleLengthSeconds}
+                        onChange={v => {
+                            if (v != null) {
+                                parameters.ticketMaxScheduleLengthSeconds = v
+                            }
+                        }}
+                    />
+                    <HelpText>
+                        Longest span from now until a weekly schedule's overall
+                        end. Default is 90 days.
                     </HelpText>
 
                     <FormGroup

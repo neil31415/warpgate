@@ -1,4 +1,6 @@
 import {
+    faBan,
+    faCalendarXmark,
     faCheck,
     faClock,
     faXmark,
@@ -12,6 +14,8 @@ export function statusIcon(status: TicketRequestStatus): IconDefinition {
             [TicketRequestStatus.Pending]: faClock,
             [TicketRequestStatus.Approved]: faCheck,
             [TicketRequestStatus.Denied]: faXmark,
+            [TicketRequestStatus.Expired]: faCalendarXmark,
+            [TicketRequestStatus.Revoked]: faBan,
         }[status] ?? faClock
     )
 }
@@ -22,6 +26,8 @@ export function statusColor(status: TicketRequestStatus): string {
             [TicketRequestStatus.Pending]: 'text-warning',
             [TicketRequestStatus.Approved]: 'text-success',
             [TicketRequestStatus.Denied]: 'text-danger',
+            [TicketRequestStatus.Expired]: 'text-muted',
+            [TicketRequestStatus.Revoked]: 'text-danger',
         }[status] ?? 'text-muted'
     )
 }

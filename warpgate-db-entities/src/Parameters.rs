@@ -307,6 +307,10 @@ pub struct Model {
     pub ticket_max_uses: Option<i16>,
     pub ticket_require_description: bool,
     pub ticket_request_show_all_targets: bool,
+    /// How long an approved request with no fixed end waits to be activated.
+    pub ticket_activation_grace_period_seconds: i64,
+    /// Longest overall span of a recurring ticket schedule.
+    pub ticket_max_schedule_length_seconds: i64,
     pub target_click_action: TargetClickAction,
     pub open_targets_in_new_tab: OpenTargetsInNewTabMode,
     pub show_session_menu: bool,
@@ -557,6 +561,8 @@ mod tests {
             ticket_max_uses: None,
             ticket_require_description: false,
             ticket_request_show_all_targets: false,
+            ticket_activation_grace_period_seconds: 86_400,
+            ticket_max_schedule_length_seconds: 7_776_000,
             target_click_action: TargetClickAction::Connect,
             open_targets_in_new_tab: OpenTargetsInNewTabMode::DefaultOn,
             show_session_menu: true,

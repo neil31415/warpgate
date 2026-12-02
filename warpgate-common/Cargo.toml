@@ -49,6 +49,8 @@ socket2 = "0.6"
 strum = { version = "0.28", features = ["derive"] }
 thiserror.workspace = true
 time.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-stream.workspace = true

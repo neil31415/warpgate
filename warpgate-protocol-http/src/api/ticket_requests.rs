@@ -4,7 +4,9 @@ use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::{ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use warpgate_common::{Secret, Target as TargetConfig, TargetId, UserId, WarpgateError};
+use warpgate_common::{
+    RoleId, Secret, Target as TargetConfig, TargetId, UserId, WarpgateError, WeeklySchedule,
+};
 use warpgate_common_http::SessionAuthorization;
 use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_common_http::errors::bad_request;
@@ -26,10 +28,44 @@ const fn is_ticket_session(ctx: &AuthenticatedRequestContext) -> bool {
 
 pub struct Api;
 
+async fn resolve_request_role(
+    db: &sea_orm::DatabaseConnection,
+    role_id: Option<RoleId>,
+    role_name: Option<&str>,
+) -> Result<Option<RoleId>, String> {
+    let role_name = role_name.map(str::trim).filter(|name| !name.is_empty());
+    let Some(name) = role_name else {
+        return Ok(role_id);
+    };
+    let Some(role) = warpgate_db_entities::Role::Entity::find()
+        .filter(warpgate_db_entities::Role::Column::Name.eq(name))
+        .one(db)
+        .await
+        .map_err(|_| "could not look up the role".to_string())?
+    else {
+        return Err("role not found".into());
+    };
+    if let Some(role_id) = role_id
+        && role_id != role.id
+    {
+        return Err("role_id and role_name do not refer to the same role".into());
+    }
+    Ok(Some(role.id))
+}
+
 #[derive(Object)]
 struct CreateTicketRequestBody {
     target_name: String,
     duration_seconds: Option<i64>,
+    valid_from: Option<OffsetDateTime>,
+    valid_until: Option<OffsetDateTime>,
+    /// IANA timezone the requester used for the absolute times.
+    timezone: Option<String>,
+    schedule: Option<WeeklySchedule>,
+    /// Role the requester holds that should limit the ticket.
+    role_id: Option<RoleId>,
+    /// Alternative to `role_id` when the caller knows the role's name.
+    role_name: Option<String>,
     description: Option<String>,
 }
 
@@ -79,6 +115,11 @@ struct TicketRequestModel {
     pub target_id: TargetId,
     pub target_name: String,
     pub requested_duration_seconds: Option<i64>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub valid_until: Option<OffsetDateTime>,
+    pub timezone: Option<String>,
+    pub schedule: Option<WeeklySchedule>,
+    pub role_id: Option<RoleId>,
     pub description: String,
     pub status: warpgate_db_entities::TicketRequest::TicketRequestStatus,
     pub resolved_by_user_id: Option<UserId>,
@@ -95,6 +136,8 @@ struct MyTicketModel {
     pub description: String,
     pub uses_left: Option<i16>,
     pub expiry: Option<OffsetDateTime>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub schedule: Option<WeeklySchedule>,
     pub created: OffsetDateTime,
 }
 
@@ -147,6 +190,8 @@ enum ActivateTicketRequestResponse {
     AlreadyActivated(Json<String>),
     #[oai(status = 410)]
     TargetGone(Json<String>),
+    #[oai(status = 400)]
+    Rejected(Json<String>),
 }
 
 #[derive(ApiResponse)]
@@ -190,6 +235,18 @@ impl Api {
             )));
         }
 
+        let role_id =
+            match resolve_request_role(&ctx.services().db, body.role_id, body.role_name.as_deref())
+                .await
+            {
+                Ok(role_id) => role_id,
+                Err(message) => {
+                    return Ok(CreateTicketRequestResponse::BadRequest(bad_request(
+                        message,
+                    )));
+                }
+            };
+
         let result = create_ticket_request(
             &ctx.services().db,
             &ctx.services().config_provider,
@@ -198,6 +255,11 @@ impl Api {
                 username: user_model.username.clone(),
                 target_name,
                 duration_seconds: body.duration_seconds,
+                valid_from: body.valid_from,
+                valid_until: body.valid_until,
+                timezone: body.timezone.clone(),
+                schedule: body.schedule.clone(),
+                role_id,
                 description: body.description.clone().unwrap_or_default(),
             },
         )
@@ -248,6 +310,11 @@ impl Api {
                 target_id: req.target_id,
                 target_name,
                 requested_duration_seconds: req.requested_duration_seconds,
+                valid_from: req.valid_from,
+                valid_until: req.valid_until,
+                timezone: req.timezone,
+                schedule: req.schedule,
+                role_id: req.role_id,
                 description: req.description,
                 status: req.status,
                 resolved_by_user_id: req.resolved_by_user_id,
@@ -318,6 +385,14 @@ impl Api {
                     "The target no longer exists".into(),
                 )))
             }
+            Err(ActivateTicketRequestError::WindowEnded) => {
+                Ok(ActivateTicketRequestResponse::TargetGone(Json(
+                    "The access window has ended".into(),
+                )))
+            }
+            Err(ActivateTicketRequestError::Rejected(message)) => {
+                Ok(ActivateTicketRequestResponse::Rejected(Json(message)))
+            }
             Err(ActivateTicketRequestError::Internal(e)) => Err(e),
         }
     }
@@ -352,6 +427,8 @@ impl Api {
                 description: ticket.description,
                 uses_left: ticket.uses_left,
                 expiry: ticket.expiry,
+                valid_from: ticket.valid_from,
+                schedule: ticket.schedule,
                 created: ticket.created,
             });
         }

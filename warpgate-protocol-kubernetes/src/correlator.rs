@@ -16,8 +16,8 @@ use warpgate_common_http::logging::get_client_ip;
 use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
 use warpgate_core::recordings::SessionRecordings;
 use warpgate_core::{
-    AdmittedTarget, AuthStateStore, Services, State, TargetAuthorization, TargetSessionStart,
-    UserSessionStateInit, WarpgateServerHandle,
+    AdmittedTarget, AuthStateStore, Services, SpentTicket, State, TargetAuthorization,
+    TargetSessionStart, UserSessionStateInit, WarpgateServerHandle,
 };
 use warpgate_db_entities::KubernetesSession::{self, Claim};
 
@@ -615,12 +615,16 @@ async fn open_session(
             .await
             .unwrap_or_else(|| Err(unauthorized())),
         // Doesn't block, so closing is only checked around admission below.
-        KubernetesIdentity::Ticket(ticket) => ticket
-            .spend(&services.db)
-            .await
-            .map_err(poem::Error::from)
-            .and_then(|authorization| authorization.ok_or_else(unauthorized))
-            .and_then(|authorization| authorization.narrow().map_err(Into::into)),
+        KubernetesIdentity::Ticket(ticket) => match ticket.spend(&services.db).await {
+            Ok(SpentTicket::Authorized(authorization)) => {
+                authorization.narrow().map_err(Into::into)
+            }
+            Ok(SpentTicket::Denied(denial)) => Err(match denial.client_reason() {
+                Some(reason) => poem::Error::from_string(reason, poem::http::StatusCode::FORBIDDEN),
+                None => unauthorized(),
+            }),
+            Err(error) => Err(poem::Error::from(error)),
+        },
     };
     match resolved {
         Ok(resolved) => {

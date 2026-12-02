@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.31.0-18-ge419220fe-modified"
+    "version": "v0.31.1-modified"
   },
   "servers": [
     {
@@ -1129,6 +1129,57 @@
           }
         ],
         "operationId": "deny_ticket_request"
+      }
+    },
+    "/ticket-requests/{id}/revoke": {
+      "post": {
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRequest"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "revoke_ticket_request"
       }
     },
     "/ssh/known-hosts": {
@@ -6191,6 +6242,18 @@
             "type": "string",
             "format": "date-time"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Limits the ticket to this role. The user does not have to hold it yet."
+          },
           "number_of_uses": {
             "type": "integer",
             "format": "int16"
@@ -7318,6 +7381,20 @@
           "ticket_request_show_all_targets": {
             "type": "boolean"
           },
+          "ticket_activation_grace_period_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long an approved request with no fixed end may wait before it expires.",
+            "maximum": 315360000.0,
+            "minimum": 60.0
+          },
+          "ticket_max_schedule_length_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Longest overall span of a recurring schedule.",
+            "maximum": 315360000.0,
+            "minimum": 60.0
+          },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
           },
@@ -7478,6 +7555,8 @@
           "ticket_auto_approve_existing_access",
           "ticket_require_description",
           "ticket_request_show_all_targets",
+          "ticket_activation_grace_period_seconds",
+          "ticket_max_schedule_length_seconds",
           "target_click_action",
           "open_targets_in_new_tab",
           "show_session_menu",
@@ -7559,6 +7638,14 @@
           },
           "ticket_request_show_all_targets": {
             "type": "boolean"
+          },
+          "ticket_activation_grace_period_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ticket_max_schedule_length_seconds": {
+            "type": "integer",
+            "format": "int64"
           },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
@@ -8512,6 +8599,19 @@
           {
             "$ref": "#/components/schemas/SshTargetPublicKeyAuth"
           }
+        ]
+      },
+      "ScheduleWeekday": {
+        "type": "string",
+        "description": "A day the weekly window is allowed to open.",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
         ]
       },
       "SecretBackend": {
@@ -9841,6 +9941,17 @@
             "type": "string",
             "format": "date-time"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid"
+          },
           "created": {
             "type": "string",
             "format": "date-time"
@@ -9900,6 +10011,28 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "role_name": {
+            "type": "string",
+            "description": "Empty when the role has been deleted."
+          },
           "description": {
             "type": "string"
           },
@@ -9935,7 +10068,9 @@
         "enum": [
           "Pending",
           "Approved",
-          "Denied"
+          "Denied",
+          "Expired",
+          "Revoked"
         ]
       },
       "Tls": {
@@ -10450,6 +10585,38 @@
         "properties": {
           "password": {
             "type": "string"
+          }
+        }
+      },
+      "WeeklySchedule": {
+        "type": "object",
+        "title": "WeeklySchedule",
+        "description": "Weekly civil-time window. Stored on tickets and ticket requests as JSON.",
+        "required": [
+          "days",
+          "from",
+          "to",
+          "timezone"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "description": "Days the window opens, in `timezone`.",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleWeekday"
+            }
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive local start, `HH:MM` (24-hour, zero-padded)."
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive local end, `HH:MM`. An earlier time than `from` crosses midnight."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Canonical IANA name, for example `Europe/Berlin`."
           }
         }
       },

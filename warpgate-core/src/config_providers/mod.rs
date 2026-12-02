@@ -20,8 +20,8 @@ use warpgate_common::auth::{
 };
 use warpgate_common::helpers::hash::hash_secret;
 use warpgate_common::{
-    Protocol, Secret, SpecificTarget, Target, TargetOptions, TargetOptionsVariant, User,
-    WarpgateError,
+    OUTSIDE_ACCESS_WINDOW, Protocol, Secret, SpecificTarget, Target, TargetOptions,
+    TargetOptionsVariant, TicketWindow, User, WarpgateError,
 };
 use warpgate_db_entities as e;
 use warpgate_sso::SsoProviderConfig;
@@ -327,16 +327,41 @@ pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
     }
 }
 
+/// Why a presented ticket did not become a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketDenial {
+    /// Nothing the client should be told apart from a generic rejection.
+    /// Keeps a wrong secret from confirming that some other ticket exists.
+    Generic,
+    /// The secret matched a ticket that is outside its access window.
+    OutsideWindow,
+}
+
+impl TicketDenial {
+    pub const fn client_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Generic => None,
+            Self::OutsideWindow => Some(OUTSIDE_ACCESS_WINDOW),
+        }
+    }
+}
+
+/// The result of checking a ticket and, when it is usable, spending one use.
+pub enum SpentTicket {
+    Authorized(TargetAuthorization),
+    Denied(TicketDenial),
+}
+
 pub async fn authorize_and_spend_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
-) -> Result<Option<TargetAuthorization>, WarpgateError> {
+) -> Result<SpentTicket, WarpgateError> {
     match validate_ticket(db, login_protection, secret, remote_ip, protocol).await? {
-        Some(ticket) => ticket.spend(db).await,
-        None => Ok(None),
+        Ok(ticket) => ticket.spend(db).await,
+        Err(denial) => Ok(SpentTicket::Denied(denial)),
     }
 }
 
@@ -367,15 +392,12 @@ impl ValidatedTicket {
         self.authorization
     }
 
-    pub async fn spend(
-        self,
-        db: &DatabaseConnection,
-    ) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    pub async fn spend(self, db: &DatabaseConnection) -> Result<SpentTicket, WarpgateError> {
         match e::Ticket::spend_use(db, self.id).await {
-            Ok(()) => Ok(Some(self.authorization)),
+            Ok(()) => Ok(SpentTicket::Authorized(self.authorization)),
             Err(WarpgateError::InvalidTicket(_)) => {
                 warn!(ticket_id = %self.id, "Ticket is revoked or used up");
-                Ok(None)
+                Ok(SpentTicket::Denied(TicketDenial::Generic))
             }
             Err(error) => Err(error),
         }
@@ -388,14 +410,14 @@ pub async fn validate_ticket(
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
-) -> Result<Option<ValidatedTicket>, WarpgateError> {
+) -> Result<Result<ValidatedTicket, TicketDenial>, WarpgateError> {
     // Spending a ticket is a login, so a blocked IP can't do it either. Checked ahead of the
     // lookup so a blocked caller can't use this as a ticket-existence oracle.
     if let Some(ip) = remote_ip
         && login_protection.check_ip_blocked(&ip).await?.is_some()
     {
         warn!("Ticket presented from a blocked IP: {ip}");
-        return Ok(None);
+        return Ok(Err(TicketDenial::Generic));
     }
 
     let ticket = {
@@ -405,11 +427,19 @@ pub async fn validate_ticket(
             .await?
     };
     if let Some(ticket) = ticket {
-        if let Some(datetime) = ticket.expiry
-            && datetime < OffsetDateTime::now_utc()
-        {
+        let now = OffsetDateTime::now_utc();
+        let window = TicketWindow {
+            valid_from: ticket.valid_from,
+            valid_until: ticket.expiry,
+            schedule: ticket.schedule.clone(),
+        };
+        if !window.allows(now) {
+            if window.has_access_window() {
+                warn!(ticket_id = %ticket.id, "{OUTSIDE_ACCESS_WINDOW}");
+                return Ok(Err(TicketDenial::OutsideWindow));
+            }
             warn!("Ticket has expired: {}", &ticket.id);
-            return Ok(None);
+            return Ok(Err(TicketDenial::Generic));
         }
 
         let Some(ticket_user) = e::User::Entity::find_by_id(ticket.user_id).one(db).await? else {
@@ -424,7 +454,7 @@ pub async fn validate_ticket(
         if !crate::auth_state_store::vet_credential_bearer(login_protection, &user, remote_ip)
             .await?
         {
-            return Ok(None);
+            return Ok(Err(TicketDenial::Generic));
         }
 
         let Some(ticket_target) = e::Target::Entity::find_by_id(ticket.target_id)
@@ -432,7 +462,7 @@ pub async fn validate_ticket(
             .await?
         else {
             warn!("Ticket target not found: {}", &ticket.target_id);
-            return Ok(None);
+            return Ok(Err(TicketDenial::Generic));
         };
 
         let target = Target::try_from(ticket_target)?;
@@ -444,7 +474,7 @@ pub async fn validate_ticket(
                 target.options.protocol(),
                 protocol
             );
-            return Ok(None);
+            return Ok(Err(TicketDenial::Generic));
         }
 
         // A ticket binds user↔target directly and mints the proof without a
@@ -456,10 +486,19 @@ pub async fn validate_ticket(
                 "Ticket {} needs role access to its target, which its user no longer has",
                 &ticket.id
             );
-            return Ok(None);
+            return Ok(Err(TicketDenial::Generic));
+        }
+        if let Some(role_id) = ticket.role_id
+            && !db::has_specific_role_access(db, user.id, target.id, role_id).await?
+        {
+            warn!(
+                "Ticket {} is limited to a role its user no longer holds for this target",
+                &ticket.id
+            );
+            return Ok(Err(TicketDenial::Generic));
         }
 
-        Ok(Some(ValidatedTicket {
+        Ok(Ok(ValidatedTicket {
             id: ticket.id,
             authorization: TargetAuthorization {
                 user_info: (&user).into(),
@@ -470,7 +509,7 @@ pub async fn validate_ticket(
         }))
     } else {
         warn!("Ticket not found");
-        Ok(None)
+        Ok(Err(TicketDenial::Generic))
     }
 }
 
@@ -593,6 +632,9 @@ mod tests {
             uses_left: Set(uses_left),
             origin: Set(e::Ticket::TicketOrigin::AdminIssued),
             expiry: Set(None),
+            valid_from: Set(None),
+            schedule: Set(None),
+            role_id: Set(None),
             created: Set(OffsetDateTime::now_utc()),
         }
         .insert(&db)
@@ -622,16 +664,16 @@ mod tests {
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
                 .unwrap();
-        assert!(authorization.is_none());
+        assert!(matches!(authorization, SpentTicket::Denied(_)));
 
         let (db, login_protection, _target, ticket_id, secret) =
             ticket_fixture(true, Some(1)).await;
-        assert!(
+        assert!(matches!(
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
-                .unwrap()
-                .is_some()
-        );
+                .unwrap(),
+            SpentTicket::Authorized(_)
+        ));
         assert_eq!(
             e::Ticket::Entity::find_by_id(ticket_id)
                 .one(&db)
@@ -662,7 +704,10 @@ mod tests {
         let (first, second) = tokio::join!(first.spend(&db), second.spend(&db));
         let authorizations: Vec<_> = [first.unwrap(), second.unwrap()]
             .into_iter()
-            .flatten()
+            .filter_map(|spent| match spent {
+                SpentTicket::Authorized(authorization) => Some(authorization),
+                SpentTicket::Denied(_) => None,
+            })
             .collect();
         assert_eq!(authorizations.len(), 1);
         // The ticket travels with the authorization so the target session it
@@ -678,7 +723,7 @@ mod tests {
             authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
                 .await
                 .unwrap();
-        assert!(second.is_none());
+        assert!(matches!(second, SpentTicket::Denied(_)));
 
         assert_eq!(
             e::Ticket::Entity::find_by_id(ticket_id)
@@ -717,7 +762,7 @@ mod tests {
             .exec(&db)
             .await
             .unwrap();
-        assert!(validate().await.unwrap().is_none());
+        assert!(validate().await.unwrap().is_err());
 
         let role_id = RoleId(Uuid::new_v4());
         e::Role::Entity::insert(e::Role::ActiveModel {
@@ -747,7 +792,7 @@ mod tests {
         .exec(&db)
         .await
         .unwrap();
-        assert!(validate().await.unwrap().is_some());
+        assert!(validate().await.unwrap().is_ok());
 
         e::UserRoleAssignment::Entity::update_many()
             .col_expr(
@@ -757,7 +802,83 @@ mod tests {
             .exec(&db)
             .await
             .unwrap();
-        assert!(validate().await.unwrap().is_none());
+        assert!(validate().await.unwrap().is_err());
+    }
+
+    /// A ticket with a start time or a weekly schedule is refused with the
+    /// access-window reason, and a use is not spent.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_ticket_outside_its_window_is_refused_without_spending_a_use() {
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use time::Duration;
+        use warpgate_common::{ScheduleWeekday, WeeklySchedule};
+
+        let (db, login_protection, _target, ticket_id, secret) =
+            ticket_fixture(false, Some(3)).await;
+        let future = OffsetDateTime::now_utc() + Duration::hours(2);
+        let model = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: e::Ticket::ActiveModel = model.into();
+        active.valid_from = Set(Some(future));
+        active.expiry = Set(Some(future + Duration::hours(1)));
+        active.update(&db).await.unwrap();
+
+        let denied = match validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
+            .await
+            .unwrap()
+        {
+            Err(denial) => denial,
+            Ok(_) => panic!("ticket was accepted before its window"),
+        };
+        assert_eq!(denied, TicketDenial::OutsideWindow);
+        assert_eq!(
+            denied.client_reason(),
+            Some(warpgate_common::OUTSIDE_ACCESS_WINDOW)
+        );
+        assert_eq!(
+            e::Ticket::Entity::find_by_id(ticket_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses_left,
+            Some(3)
+        );
+
+        // A weekday that is not today, so the schedule cannot be open right now.
+        let other = match OffsetDateTime::now_utc().weekday() {
+            time::Weekday::Monday => ScheduleWeekday::Tue,
+            _ => ScheduleWeekday::Mon,
+        };
+        let model = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: e::Ticket::ActiveModel = model.into();
+        active.valid_from = Set(None);
+        active.expiry = Set(Some(OffsetDateTime::now_utc() + Duration::days(2)));
+        active.schedule = Set(Some(WeeklySchedule {
+            days: vec![other],
+            from: "00:00".into(),
+            to: "12:00".into(),
+            timezone: "UTC".into(),
+        }));
+        active.update(&db).await.unwrap();
+
+        let denied = match validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
+            .await
+            .unwrap()
+        {
+            Err(denial) => denial,
+            Ok(_) => panic!("ticket was accepted outside its schedule"),
+        };
+        assert_eq!(denied, TicketDenial::OutsideWindow);
     }
 
     struct FixedPolicy(bool);

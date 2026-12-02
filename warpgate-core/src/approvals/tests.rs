@@ -973,6 +973,9 @@ pub(crate) async fn seed_ticket(
         uses_left: Set(uses_left),
         origin: Set(Ticket::TicketOrigin::AdminIssued),
         expiry: Set(expiry),
+        valid_from: Set(None),
+        schedule: Set(None),
+        role_id: Set(None),
         created: Set(OffsetDateTime::now_utc()),
     })
     .exec(db)

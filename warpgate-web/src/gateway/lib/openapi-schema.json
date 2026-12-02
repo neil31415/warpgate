@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.31.0-18-ge419220fe-modified"
+    "version": "v0.31.1-modified"
   },
   "servers": [
     {
@@ -1152,6 +1152,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1780,6 +1790,30 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone the requester used for the absolute times."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Role the requester holds that should limit the ticket."
+          },
+          "role_name": {
+            "type": "string",
+            "description": "Alternative to `role_id` when the caller knows the role's name."
+          },
           "description": {
             "type": "string"
           }
@@ -2103,6 +2137,8 @@
           "ticket_self_service_enabled",
           "ticket_require_description",
           "ticket_request_show_all_targets",
+          "ticket_activation_grace_period_seconds",
+          "ticket_max_schedule_length_seconds",
           "target_click_action",
           "open_targets_in_new_tab",
           "web_clients_enabled",
@@ -2166,6 +2202,14 @@
           },
           "ticket_request_show_all_targets": {
             "type": "boolean"
+          },
+          "ticket_activation_grace_period_seconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ticket_max_schedule_length_seconds": {
+            "type": "integer",
+            "format": "int64"
           },
           "target_click_action": {
             "$ref": "#/components/schemas/TargetClickAction"
@@ -2322,6 +2366,13 @@
           "expiry": {
             "type": "string",
             "format": "date-time"
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
           },
           "created": {
             "type": "string",
@@ -2492,6 +2543,19 @@
             "format": "uint16"
           }
         }
+      },
+      "ScheduleWeekday": {
+        "type": "string",
+        "description": "A day the weekly window is allowed to open.",
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ]
       },
       "SetupState": {
         "type": "object",
@@ -2696,6 +2760,28 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Inclusive UTC start. `None` with a duration means the window starts at activation."
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Inclusive UTC end of a fixed window. `None` with a duration means the end is computed at activation."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "IANA timezone the requester used when choosing the window, for display."
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Optional role the ticket is limited to."
+          },
           "description": {
             "type": "string"
           },
@@ -2755,6 +2841,24 @@
             "type": "integer",
             "format": "int64"
           },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/WeeklySchedule"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid"
+          },
           "description": {
             "type": "string"
           },
@@ -2799,7 +2903,9 @@
         "enum": [
           "Pending",
           "Approved",
-          "Denied"
+          "Denied",
+          "Expired",
+          "Revoked"
         ]
       },
       "TicketRequestTarget": {
@@ -2917,6 +3023,38 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/TargetKind"
+          }
+        }
+      },
+      "WeeklySchedule": {
+        "type": "object",
+        "title": "WeeklySchedule",
+        "description": "Weekly civil-time window. Stored on tickets and ticket requests as JSON.",
+        "required": [
+          "days",
+          "from",
+          "to",
+          "timezone"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "description": "Days the window opens, in `timezone`.",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleWeekday"
+            }
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive local start, `HH:MM` (24-hour, zero-padded)."
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive local end, `HH:MM`. An earlier time than `from` crosses midnight."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Canonical IANA name, for example `Europe/Berlin`."
           }
         }
       }

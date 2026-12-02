@@ -1,7 +1,5 @@
 <script lang="ts">
     import {
-        faCalendarCheck,
-        faCalendarXmark,
         faSquareCheck,
         faSquareXmark,
     } from '@fortawesome/free-solid-svg-icons'
@@ -13,7 +11,8 @@
         TicketRequestStatus,
     } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
-    import { formatDurationAsHumantime } from 'common/duration'
+    import AccessWindowSummary from 'common/AccessWindowSummary.svelte'
+    import AsyncButton from 'common/AsyncButton.svelte'
     import EmptyState from 'common/EmptyState.svelte'
     import { stringifyError } from 'common/errors'
     import Loadable from 'common/Loadable.svelte'
@@ -61,6 +60,15 @@
     }
 
     const initPromise = load()
+
+    async function revokeRequest(request: TicketRequest) {
+        try {
+            await api.revokeTicketRequest({ id: request.id })
+            await loadRequests()
+        } catch (err) {
+            error = await stringifyError(err)
+        }
+    }
 
     async function deleteTicket(ticket: Ticket) {
         try {
@@ -134,18 +142,11 @@
                                         {ticket.description}
                                     </small>
                                 {/if}
-                                {#if ticket.expiry}
-                                    <small
-                                        class="text-muted d-flex align-items-center gap-2"
-                                    >
-                                        <Fa
-                                            icon={ticket.expiry > new Date()
-                                                ? faCalendarCheck
-                                                : faCalendarXmark}
-                                        />
-                                        Until {ticket.expiry?.toLocaleString()}
-                                    </small>
-                                {/if}
+                                <AccessWindowSummary
+                                    validFrom={ticket.validFrom}
+                                    validUntil={ticket.expiry}
+                                    schedule={ticket.schedule}
+                                />
                             </div>
                             {#if ticket.usesLeft != null}
                                 {#if ticket.usesLeft > 0}
@@ -234,12 +235,16 @@
                                         >{request.description}</small
                                     >
                                 {/if}
-                                {#if request.requestedDurationSeconds}
+                                <AccessWindowSummary
+                                    validFrom={request.validFrom}
+                                    validUntil={request.validUntil}
+                                    durationSeconds={request.requestedDurationSeconds}
+                                    timezone={request.timezone}
+                                    schedule={request.schedule}
+                                />
+                                {#if request.roleName}
                                     <small class="d-block text-muted">
-                                        Duration:
-                                        {formatDurationAsHumantime(
-                                            request.requestedDurationSeconds,
-                                        )}
+                                        Role: {request.roleName}
                                     </small>
                                 {/if}
                                 {#if request.resolvedByUserId}
@@ -259,6 +264,13 @@
                                     <small class="d-block text-info">
                                         Awaiting user activation
                                     </small>
+                                    <AsyncButton
+                                        color="link"
+                                        class="p-0"
+                                        click={() => revokeRequest(request)}
+                                    >
+                                        Revoke
+                                    </AsyncButton>
                                 {/if}
                                 {#if request.denyReason}
                                     <small class="d-block text-danger">

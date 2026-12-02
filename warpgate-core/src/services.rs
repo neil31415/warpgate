@@ -16,7 +16,8 @@ use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::auth::{AuthState, CredentialKind};
 use warpgate_common::{
-    GlobalParams, Protocol, Secret, TargetId, UserId, UserSessionId, WarpgateConfig, WarpgateError,
+    GlobalParams, Protocol, Secret, TargetId, TicketWindow, UserId, UserSessionId, WarpgateConfig,
+    WarpgateError,
 };
 use warpgate_db_entities::Parameters::MfaEnforcement;
 use warpgate_db_entities::{
@@ -139,6 +140,53 @@ impl Services {
         )
         .await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
+    /// Ends sessions whose ticket is inside its overall expiry but outside a
+    /// start time or weekly schedule. Overall expiry is handled by
+    /// [`Self::close_sessions_of_expired_tickets`]; a schedule cannot be
+    /// decided in SQL because of timezones and DST.
+    pub async fn close_sessions_outside_ticket_windows(&self) -> Result<(), WarpgateError> {
+        let now = OffsetDateTime::now_utc();
+        let candidates = Ticket::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(Ticket::Column::Schedule.is_not_null())
+                    .add(Ticket::Column::ValidFrom.is_not_null()),
+            )
+            .filter(
+                Condition::any()
+                    .add(Ticket::Column::Expiry.is_null())
+                    .add(Ticket::Column::Expiry.gte(now)),
+            )
+            .all(&self.db)
+            .await?;
+        let closed: Vec<_> = candidates
+            .iter()
+            .filter(|ticket| {
+                !TicketWindow {
+                    valid_from: ticket.valid_from,
+                    valid_until: ticket.expiry,
+                    schedule: ticket.schedule.clone(),
+                }
+                .allows(now)
+            })
+            .map(|ticket| ticket.id)
+            .collect();
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let ids = TargetSession::open_user_sessions_admitted_by_tickets(
+            &self.db,
+            Ticket::Column::Id.is_in(closed),
+        )
+        .await?;
+        self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
+    pub async fn expire_lapsed_ticket_requests(&self) -> Result<(), WarpgateError> {
+        crate::ticket_requests::expire_lapsed_ticket_requests(&self.db).await?;
+        Ok(())
     }
 
     /// Close sessions whose role-based access has ended: their user no longer
@@ -291,6 +339,12 @@ impl Services {
                     interval.tick().await;
                     if let Err(error) = services.close_sessions_of_expired_tickets().await {
                         warn!("Failed to close sessions of expired tickets: {error}");
+                    }
+                    if let Err(error) = services.close_sessions_outside_ticket_windows().await {
+                        warn!("Failed to close sessions outside ticket access windows: {error}");
+                    }
+                    if let Err(error) = services.expire_lapsed_ticket_requests().await {
+                        warn!("Failed to expire lapsed ticket requests: {error}");
                     }
                     if let Err(error) = services.close_sessions_without_role_access().await {
                         warn!("Failed to close sessions without role access: {error}");

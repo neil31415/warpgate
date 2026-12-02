@@ -7,11 +7,14 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, ModelTrait, QueryFilte
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
-use warpgate_common::{AdminPermission, TargetId, UserId, WarpgateError};
+use warpgate_common::{
+    AdminPermission, RoleId, TargetId, UserId, WarpgateError, WeeklySchedule, WindowLimits,
+    WindowRequest, resolve_window,
+};
 use warpgate_common_http::auth::web_reauth_required;
 use warpgate_common_http::errors::bad_request;
 use warpgate_core::logging::AuditEvent;
-use warpgate_db_entities::{Target, Ticket, User};
+use warpgate_db_entities::{Parameters, Target, Ticket, User};
 
 use super::AdminContext;
 
@@ -29,6 +32,9 @@ pub struct TicketModel {
     pub uses_left: Option<i16>,
     pub self_service: bool,
     pub expiry: Option<OffsetDateTime>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub schedule: Option<WeeklySchedule>,
+    pub role_id: Option<RoleId>,
     pub created: OffsetDateTime,
 }
 
@@ -57,6 +63,9 @@ impl TicketModel {
             target: target.name,
             uses_left: ticket.uses_left,
             expiry: ticket.expiry,
+            valid_from: ticket.valid_from,
+            schedule: ticket.schedule,
+            role_id: ticket.role_id,
             created: ticket.created,
             self_service: ticket.origin.is_self_service(),
         })
@@ -76,6 +85,10 @@ struct CreateTicketRequest {
     target_id: Option<TargetId>,
     target_name: Option<String>,
     expiry: Option<OffsetDateTime>,
+    valid_from: Option<OffsetDateTime>,
+    schedule: Option<WeeklySchedule>,
+    /// Limits the ticket to this role. The user does not have to hold it yet.
+    role_id: Option<RoleId>,
     number_of_uses: Option<i16>,
     description: Option<String>,
 }
@@ -170,6 +183,45 @@ impl Api {
             return Ok(CreateTicketResponse::NotFound);
         };
 
+        let policy = Parameters::Entity::get(db).await?;
+        let max_duration = target
+            .ticket_max_duration_seconds
+            .or(policy.ticket_max_duration_seconds);
+        let timezone = body
+            .schedule
+            .as_ref()
+            .map(|schedule| schedule.timezone.clone())
+            .or_else(|| body.valid_from.map(|_| "UTC".to_string()));
+        let window = match resolve_window(
+            WindowRequest {
+                duration_seconds: None,
+                valid_from: body.valid_from,
+                valid_until: body.expiry,
+                timezone,
+                schedule: body.schedule.clone(),
+            },
+            &WindowLimits {
+                max_duration_seconds: max_duration,
+                max_schedule_length_seconds: policy.ticket_max_schedule_length_seconds,
+                now: OffsetDateTime::now_utc(),
+                cap_expiry_only: false,
+            },
+        ) {
+            Ok(window) => window,
+            Err(message) => return Ok(CreateTicketResponse::BadRequest(bad_request(message))),
+        };
+        if let Some(role_id) = body.role_id {
+            match warpgate_core::ticket_requests::ensure_role_grant(db, role_id, target.id, None)
+                .await
+            {
+                Ok(()) => {}
+                Err(WarpgateError::InvalidRequest(message)) => {
+                    return Ok(CreateTicketResponse::BadRequest(bad_request(message)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
         let secret = generate_ticket_secret();
         let values = Ticket::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -177,7 +229,10 @@ impl Api {
             user_id: Set(user.id),
             target_id: Set(target.id),
             created: Set(OffsetDateTime::now_utc()),
-            expiry: Set(body.expiry),
+            expiry: Set(window.valid_until),
+            valid_from: Set(window.valid_from),
+            schedule: Set(window.schedule),
+            role_id: Set(body.role_id),
             uses_left: Set(body.number_of_uses),
             description: Set(body.description.clone().unwrap_or_default()),
             origin: Set(Ticket::TicketOrigin::AdminIssued),

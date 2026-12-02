@@ -8,7 +8,14 @@
         ModalBody,
         ModalFooter,
     } from '@sveltestrap/sveltestrap'
+    import AccessWindowSummary from 'common/AccessWindowSummary.svelte'
     import AsyncButton from 'common/AsyncButton.svelte'
+    import {
+        browserTimeZone,
+        civilToUtc,
+        type ScheduleFields,
+        type WeekdayId,
+    } from 'common/accessWindow'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import {
         formatDurationAsHumantime,
@@ -20,6 +27,7 @@
     import InfoBox from 'common/InfoBox.svelte'
     import Loadable from 'common/Loadable.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
+    import ScheduleEditor from 'common/ScheduleEditor.svelte'
     import { statusColor, statusIcon } from 'common/ticketRequestStatus'
     import {
         type ActivatedTicketTargetInfo,
@@ -84,6 +92,23 @@
         paramDuration || formatDurationAsHumantime(DEFAULT_DURATION_SECONDS),
     )
     let durationTouched = $state(!!paramDuration)
+    type WindowMode = 'duration' | 'window' | 'weekly'
+    let windowMode = $state<WindowMode>('duration')
+    let timezone = $state(browserTimeZone())
+    let windowStart = $state('')
+    let windowEnd = $state('')
+    let scheduleDays = $state<WeekdayId[]>(['mon', 'tue', 'wed', 'thu', 'fri'])
+    let scheduleFrom = $state('09:30')
+    let scheduleTo = $state('18:00')
+    let scheduleZone = $state(browserTimeZone())
+    let roleName = $state('')
+
+    let schedule = $derived<ScheduleFields>({
+        days: scheduleDays,
+        from: scheduleFrom,
+        to: scheduleTo,
+        timezone: scheduleZone.trim(),
+    })
 
     let selectedTicketRequestTarget = $derived(
         ticketRequestTargets?.find(target => target.name === selectedTarget),
@@ -136,8 +161,48 @@
         descriptionRequired && !description.trim(),
     )
 
+    let windowError = $derived.by(() => {
+        if (windowMode === 'duration') {
+            return durationError
+        }
+        if (!timezone.trim()) {
+            return 'Timezone is required'
+        }
+        if (windowMode === 'window') {
+            if (!windowStart && !windowEnd && !durationSeconds) {
+                return 'Set a start and end, or a start and a duration'
+            }
+            if (windowStart && !windowEnd && !durationSeconds) {
+                return 'A start time needs an end time or a duration'
+            }
+            if (windowEnd && durationSeconds) {
+                return 'Set an end time or a duration, not both'
+            }
+            if (windowStart && !civilToUtc(windowStart, timezone.trim())) {
+                return 'Start time is invalid'
+            }
+            if (windowEnd && !civilToUtc(windowEnd, timezone.trim())) {
+                return 'End time is invalid'
+            }
+            return undefined
+        }
+        if (!schedule.days.length) {
+            return 'Pick at least one day'
+        }
+        if (!schedule.timezone) {
+            return 'Schedule timezone is required'
+        }
+        if (!windowEnd && !durationSeconds) {
+            return 'A weekly schedule needs an overall end or a duration'
+        }
+        if (windowEnd && durationSeconds) {
+            return 'Set an overall end or a duration, not both'
+        }
+        return durationError
+    })
+
     let formInvalid = $derived(
-        !!durationError || descriptionMissing || !!unavailableTarget,
+        !!windowError || descriptionMissing || !!unavailableTarget,
     )
 
     async function load() {
@@ -166,11 +231,32 @@
         lastSecret = undefined
         lastTarget = undefined
         try {
+            const zone = timezone.trim()
+            const start = windowStart
+                ? civilToUtc(windowStart, zone)
+                : undefined
+            const end = windowEnd ? civilToUtc(windowEnd, zone) : undefined
             const result = await api.createTicketRequest({
                 createTicketRequestBody: {
                     targetName: selectedTarget,
-                    durationSeconds: durationSeconds || undefined,
                     description: description || undefined,
+                    durationSeconds:
+                        windowMode === 'duration' || !end
+                            ? durationSeconds || undefined
+                            : undefined,
+                    validFrom: windowMode === 'duration' ? undefined : start,
+                    validUntil: windowMode === 'duration' ? undefined : end,
+                    timezone: windowMode === 'duration' ? undefined : zone,
+                    schedule:
+                        windowMode === 'weekly'
+                            ? {
+                                  days: schedule.days,
+                                  from: schedule.from,
+                                  to: schedule.to,
+                                  timezone: schedule.timezone,
+                              }
+                            : undefined,
+                    roleName: roleName.trim() || undefined,
                 },
             })
             if (result.autoApprovedTicketSecret) {
@@ -323,28 +409,93 @@
                         {/if}
                     </FormGroup>
 
-                    <FormGroup floating label="Duration">
+                    <FormGroup floating label="Access">
+                        <select bind:value={windowMode} class="form-control">
+                            <option value="duration">
+                                Duration, starting when activated
+                            </option>
+                            <option value="window">One-time window</option>
+                            <option value="weekly">Weekly schedule</option>
+                        </select>
+                    </FormGroup>
+
+                    {#if windowMode !== 'weekly' || !windowEnd}
+                        <FormGroup floating label="Duration">
+                            <input
+                                type="text"
+                                bind:value={durationText}
+                                class="form-control"
+                                class:is-invalid={!!durationError}
+                                placeholder="e.g. 8h, 30m, 1d"
+                                oninput={() => (durationTouched = true)}
+                            >
+                            {#if durationError}
+                                <div class="invalid-feedback">
+                                    {durationError}
+                                </div>
+                            {:else if maxDurationSeconds &&
+                                windowMode !== 'weekly'}
+                                <small class="form-text text-muted">
+                                    Maximum:
+                                    {formatDurationAsHumantime(
+                                        maxDurationSeconds,
+                                    )}
+                                </small>
+                            {:else}
+                                <small class="form-text text-muted">
+                                    Examples: 30m, 8h, 1d, 2h30m
+                                </small>
+                            {/if}
+                        </FormGroup>
+                    {/if}
+
+                    {#if windowMode !== 'duration'}
+                        <FormGroup floating label="Timezone">
+                            <input
+                                type="text"
+                                class="form-control"
+                                bind:value={timezone}
+                                placeholder="Europe/Berlin"
+                            >
+                        </FormGroup>
+                        <FormGroup floating label="Starts">
+                            <input
+                                type="datetime-local"
+                                class="form-control"
+                                bind:value={windowStart}
+                            >
+                        </FormGroup>
+                        <FormGroup floating label="Ends">
+                            <input
+                                type="datetime-local"
+                                class="form-control"
+                                bind:value={windowEnd}
+                            >
+                        </FormGroup>
+                    {/if}
+
+                    {#if windowMode === 'weekly'}
+                        <ScheduleEditor
+                            bind:days={scheduleDays}
+                            bind:from={scheduleFrom}
+                            bind:to={scheduleTo}
+                            bind:timezone={scheduleZone}
+                        />
+                    {/if}
+
+                    <FormGroup floating label="Limit to role (optional)">
                         <input
                             type="text"
-                            bind:value={durationText}
                             class="form-control"
-                            class:is-invalid={!!durationError}
-                            placeholder="e.g. 8h, 30m, 1d"
-                            oninput={() => (durationTouched = true)}
+                            bind:value={roleName}
+                            placeholder="ops-support"
                         >
-                        {#if durationError}
-                            <div class="invalid-feedback">{durationError}</div>
-                        {:else if maxDurationSeconds}
-                            <small class="form-text text-muted">
-                                Maximum:
-                                {formatDurationAsHumantime(maxDurationSeconds)}
-                            </small>
-                        {:else}
-                            <small class="form-text text-muted">
-                                Examples: 30m, 8h, 1d, 2h30m
-                            </small>
-                        {/if}
                     </FormGroup>
+                    {#if windowError && windowMode !== 'duration'}
+                        <small class="d-block text-danger mb-2">
+                            {windowError}
+                        </small>
+                    {/if}
                 </form>
             {:else if ticketRequestTargets}
                 <EmptyState
@@ -400,6 +551,14 @@
                                     >{request.description}</small
                                 >
                             {/if}
+                            <AccessWindowSummary
+                                validFrom={request.validFrom}
+                                validUntil={request.validUntil}
+                                durationSeconds={request.requestedDurationSeconds}
+                                timezone={request.timezone}
+                                schedule={request.schedule}
+                                graceSeconds={$serverInfo?.ticketActivationGracePeriodSeconds}
+                            />
                         </div>
                         {#if request.status === TicketRequestStatus.Approved &&
                             !request.ticketId}
@@ -442,14 +601,11 @@
                                     >{ticket.description}</small
                                 >
                             {/if}
-                            {#if ticket.expiry}
-                                <small class="d-block text-muted">
-                                    {expired ? 'Expired' : 'Expires'}
-                                    {#key expired}
-                                        <RelativeDate date={ticket.expiry} />
-                                    {/key}
-                                </small>
-                            {/if}
+                            <AccessWindowSummary
+                                validFrom={ticket.validFrom}
+                                validUntil={ticket.expiry}
+                                schedule={ticket.schedule}
+                            />
                             {#if ticket.usesLeft != null}
                                 <small class="d-block text-muted">
                                     {ticket.usesLeft}

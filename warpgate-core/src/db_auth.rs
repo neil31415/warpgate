@@ -19,8 +19,8 @@ use crate::approvals::{GateOutcome, GatedConnection};
 use crate::auth::submit_credential;
 use crate::login_protection::FailedAttemptInfo;
 use crate::{
-    ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, authorize_and_spend_ticket,
-    authorize_for_target_by_name, wait_for_auth_completion,
+    ApprovedTarget, AuthorizedIdentity, Services, SpentTicket, TargetAuthorization,
+    authorize_and_spend_ticket, authorize_for_target_by_name, wait_for_auth_completion,
 };
 
 /// Credential kinds the database protocols can collect. In-browser approval
@@ -76,6 +76,13 @@ pub trait DbAuthTransport {
 
     /// Tell the client the login was denied.
     async fn send_denied(&mut self) -> Result<(), Self::Error>;
+
+    /// Denial that names a reason the protocol can show. The default keeps the
+    /// generic denial for protocols that have not grown a message of their own.
+    async fn send_denied_with_reason(&mut self, reason: &str) -> Result<(), Self::Error> {
+        let _ = reason;
+        self.send_denied().await
+    }
 
     /// Announce to the client that session is waiting for admin approval.
     /// The impl may take and consume the auth_ok permit at this point.
@@ -149,7 +156,7 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
             .await
         }
         AuthSelector::Ticket { secret } => {
-            let Some(authorization) = authorize_and_spend_ticket(
+            let authorization = match authorize_and_spend_ticket(
                 &services.db,
                 &services.login_protection,
                 &secret,
@@ -157,9 +164,16 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
                 T::PROTOCOL,
             )
             .await?
-            else {
-                transport.send_denied().await?;
-                return Ok(None);
+            {
+                SpentTicket::Authorized(authorization) => authorization,
+                SpentTicket::Denied(denial) => {
+                    if let Some(reason) = denial.client_reason() {
+                        transport.send_denied_with_reason(reason).await?;
+                    } else {
+                        transport.send_denied().await?;
+                    }
+                    return Ok(None);
+                }
             };
 
             info!(
