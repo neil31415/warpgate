@@ -13,13 +13,15 @@ rejected. The test picks a fixed-offset zone whose local hour is 12 and uses
 
 import time
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import requests
 
 from .api_client import admin_client, sdk
+from .approval_util import create_password_user
 from .conftest import WarpgateProcess
 from .test_http_common import *  # noqa
+from .util import open_wg_sqlite_db
 
 OUTSIDE = "outside allowed access window"
 ADMIN = {"X-Warpgate-Token": "token-value"}
@@ -96,6 +98,41 @@ def _open_with_ticket(url, target_name, secret):
         headers={"Authorization": f"Warpgate {secret}"},
         allow_redirects=False,
     )
+
+
+def _same_id(stored, request_id):
+    if isinstance(stored, bytes):
+        if len(stored) == 16:
+            return str(UUID(bytes=stored)) == request_id
+        return stored.decode() == request_id
+    return str(stored).lower() == request_id.lower()
+
+
+def _close_request_window(config_path, request_id):
+    """Put one request's absolute end in the past, keeping the stored timestamp format."""
+    db = open_wg_sqlite_db(config_path)
+    try:
+        rows = db.execute("SELECT id, valid_until FROM ticket_requests").fetchall()
+        match = next((row for row in rows if _same_id(row[0], request_id)), None)
+        assert match is not None, f"request {request_id} not in the database"
+        stored_id, valid_until = match
+        text = valid_until.decode() if isinstance(valid_until, bytes) else str(valid_until)
+        assert len(text) >= 5 and text[:4].isdigit() and not text[4].isdigit(), text
+        closed = "2000" + text[4:]
+        updated = db.execute(
+            "UPDATE ticket_requests SET valid_until = ? WHERE id = ?",
+            (closed, stored_id),
+        )
+        assert updated.rowcount == 1, updated.rowcount
+        db.commit()
+    finally:
+        db.close()
+
+
+def _ticket_request(admin, url, request_id):
+    listed = admin.get(f"{url}/@warpgate/admin/api/ticket-requests")
+    assert listed.status_code == 200, listed.text
+    return next(item for item in listed.json() if item["id"] == request_id)
 
 
 def _zone_where_local_hour_is_noon():
@@ -283,3 +320,54 @@ class TestTicketWindows:
                         ticket_approval_grace_seconds=86400,
                     )
                 )
+
+    def test_approving_a_closed_window_records_the_admin(
+        self,
+        echo_server_port,
+        shared_wg: WarpgateProcess,
+    ):
+        """Approve of an already-ended window expires it and names the admin."""
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target = _setup(api, echo_server_port)
+            api.update_parameters(_params())
+            admin_user, _role = create_password_user(api)
+            builtin = next(role for role in api.get_admin_roles() if role.name == "warpgate:admin")
+            api.add_user_admin_role(admin_user.id, builtin.id)
+
+        try:
+            session = _login(url, user.username)
+            start = datetime.now(timezone.utc) + timedelta(hours=1)
+            created = session.post(
+                f"{url}/@warpgate/api/ticket-requests",
+                json={
+                    "target_name": target.name,
+                    "valid_from": _iso(start),
+                    "valid_until": _iso(start + timedelta(hours=1)),
+                    "timezone": "UTC",
+                    "description": "already over",
+                },
+            )
+            assert created.status_code == 201, created.text
+            request_id = created.json()["request"]["id"]
+            _close_request_window(shared_wg.config_path, request_id)
+
+            admin = _login(url, admin_user.username)
+            approved = admin.post(
+                f"{url}/@warpgate/admin/api/ticket-requests/{request_id}/approve"
+            )
+            # The sweep runs every few seconds and can close the row first.
+            # That path has no admin, so it does not record a resolver.
+            if approved.status_code == 404:
+                assert _ticket_request(admin, url, request_id)["status"] == "Expired"
+                return
+            assert approved.status_code == 400, approved.text
+            assert "already ended" in approved.text
+            row = _ticket_request(admin, url, request_id)
+            assert row["status"] == "Expired"
+            assert row["resolved_by_user_id"].lower() == str(admin_user.id).lower()
+            assert row["resolved_by_username"] == admin_user.username
+            assert row["resolved_at"]
+        finally:
+            with admin_client(url) as api:
+                api.update_parameters(_params(ticket_self_service_enabled=False))
