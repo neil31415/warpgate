@@ -423,6 +423,21 @@ async fn expire_pending_request_past_its_window(
     ))
 }
 
+// A race test parks every caller here after it has observed `Pending` and
+// before it writes, so the conditional updates run together. Nothing waits
+// unless that test has opened the gate.
+#[cfg(test)]
+tokio::task_local! {
+    static PENDING_TRANSITION_GATE: Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+async fn wait_to_transition_pending() {
+    if let Ok(gate) = PENDING_TRANSITION_GATE.try_with(Arc::clone) {
+        gate.wait().await;
+    }
+}
+
 pub async fn approve_ticket_request(
     db: &sea_orm::DatabaseConnection,
     request_id: Uuid,
@@ -467,18 +482,43 @@ pub async fn approve_ticket_request(
         return Ok(None);
     }
 
-    let mut active: TicketRequest::ActiveModel = request.into();
-    active.status = Set(TicketRequestStatus::Approved);
-    active.resolved_by_user_id = Set(admin_user_id);
-    active.resolved_at = Set(Some(OffsetDateTime::now_utc()));
-    let updated = active.update(db_conn).await?;
+    // The checks above are a snapshot. The write itself matches `status =
+    // Pending`, like the closed-window expiry and like revoke, so a concurrent
+    // approve, deny, or sweep is not overwritten. A lost race writes nothing.
+    #[cfg(test)]
+    wait_to_transition_pending().await;
+
+    let resolved_at = OffsetDateTime::now_utc();
+    let updated = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Approved),
+        )
+        .col_expr(
+            TicketRequest::Column::ResolvedByUserId,
+            Expr::value(admin_user_id),
+        )
+        .col_expr(TicketRequest::Column::ResolvedAt, Expr::value(resolved_at))
+        .filter(TicketRequest::Column::Id.eq(request_id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
+        .exec(db_conn)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Ok(None);
+    }
+    let Some(row) = TicketRequest::Entity::find_by_id(request_id)
+        .one(db_conn)
+        .await?
+    else {
+        return Ok(None);
+    };
 
     info!(
         "Admin {:?} approved ticket request {}",
         admin_user_id, request_id
     );
 
-    Ok(Some(updated))
+    Ok(Some(row))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -635,13 +675,16 @@ pub async fn deny_ticket_request(
 ) -> Result<Option<TicketRequest::Model>, WarpgateError> {
     let db_conn = db;
 
-    let Some(request) = TicketRequest::Entity::find_by_id(request_id)
+    // Observed before the write. The update below repeats the Pending check
+    // in the database, so this snapshot is not what authorizes the change.
+    if TicketRequest::Entity::find_by_id(request_id)
         .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
         .one(db_conn)
         .await?
-    else {
+        .is_none()
+    {
         return Ok(None);
-    };
+    }
 
     let reason = reason.map(|r| {
         if r.chars().count() > 2000 {
@@ -651,19 +694,43 @@ pub async fn deny_ticket_request(
         }
     });
 
-    let mut active: TicketRequest::ActiveModel = request.into();
-    active.status = Set(TicketRequestStatus::Denied);
-    active.resolved_by_user_id = Set(admin_user_id);
-    active.resolved_at = Set(Some(OffsetDateTime::now_utc()));
-    active.deny_reason = Set(reason);
-    let updated = active.update(db_conn).await?;
+    // Same compare-and-set as approve. A deny that loses the race must not
+    // stamp a deny reason onto a row another caller already resolved.
+    #[cfg(test)]
+    wait_to_transition_pending().await;
+
+    let resolved_at = OffsetDateTime::now_utc();
+    let updated = TicketRequest::Entity::update_many()
+        .col_expr(
+            TicketRequest::Column::Status,
+            Expr::value(TicketRequestStatus::Denied),
+        )
+        .col_expr(
+            TicketRequest::Column::ResolvedByUserId,
+            Expr::value(admin_user_id),
+        )
+        .col_expr(TicketRequest::Column::ResolvedAt, Expr::value(resolved_at))
+        .col_expr(TicketRequest::Column::DenyReason, Expr::value(reason))
+        .filter(TicketRequest::Column::Id.eq(request_id))
+        .filter(TicketRequest::Column::Status.eq(TicketRequestStatus::Pending))
+        .exec(db_conn)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Ok(None);
+    }
+    let Some(row) = TicketRequest::Entity::find_by_id(request_id)
+        .one(db_conn)
+        .await?
+    else {
+        return Ok(None);
+    };
 
     info!(
         "Admin {:?} denied ticket request {}",
         admin_user_id, request_id
     );
 
-    Ok(Some(updated))
+    Ok(Some(row))
 }
 
 fn window_of(request: &TicketRequest::Model) -> ResolvedWindow {
@@ -1683,5 +1750,151 @@ mod tests {
         if let Err(error) = rejected {
             assert!(error.to_string().contains("out of range"));
         }
+    }
+
+    async fn pending_duration_request(
+        db: &sea_orm::DatabaseConnection,
+        config: &Arc<ConfigProviderEnum>,
+        user_id: UserId,
+    ) -> Uuid {
+        let created = create_ticket_request(
+            db,
+            config,
+            params(
+                user_id,
+                ResolvedWindow {
+                    valid_from: None,
+                    valid_until: None,
+                    duration_seconds: Some(600),
+                    timezone: None,
+                    schedule: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.request.status, TicketRequestStatus::Pending);
+        assert!(created.request.ticket_id.is_none());
+        created.request.id
+    }
+
+    async fn ticket_rows(db: &sea_orm::DatabaseConnection) -> usize {
+        Ticket::Entity::find().all(db).await.unwrap().len()
+    }
+
+    /// `Some` is the admin API's 200 and `None` is its 404. The gate holds both
+    /// callers after they have seen Pending, the window an unconditional update
+    /// used to let both of them win.
+    async fn join_at_the_pending_write<T>(
+        first: impl std::future::Future<Output = T>,
+        second: impl std::future::Future<Output = T>,
+    ) -> (T, T) {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::PENDING_TRANSITION_GATE.scope(gate, async move { tokio::join!(first, second) }),
+        )
+        .await
+        .expect("pending-transition race did not finish")
+    }
+
+    #[tokio::test]
+    async fn concurrent_approve_and_deny_let_exactly_one_win() {
+        let (db, config, user_id, _) = fixture().await;
+        let request_id = pending_duration_request(&db, &config, user_id).await;
+        let approver = UserId(Uuid::new_v4());
+        let denier = UserId(Uuid::new_v4());
+
+        let (approved, denied) = join_at_the_pending_write(
+            approve_ticket_request(&db, request_id, Some(approver)),
+            deny_ticket_request(&db, request_id, Some(denier), Some("no".into())),
+        )
+        .await;
+        let approved = approved.expect("approve query");
+        let denied = denied.expect("deny query");
+        assert_eq!(
+            u8::from(approved.is_some()) + u8::from(denied.is_some()),
+            1,
+            "exactly one of approve and deny succeeds"
+        );
+
+        let row = TicketRequest::Entity::find_by_id(request_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket_rows(&db).await, 0);
+
+        if let Some(winner) = approved {
+            assert!(denied.is_none());
+            assert_eq!(winner, row);
+            assert_eq!(row.status, TicketRequestStatus::Approved);
+            assert_eq!(row.resolved_by_user_id, Some(approver));
+            assert!(row.deny_reason.is_none());
+            let activated = activate_ticket_request(&db, request_id, user_id)
+                .await
+                .expect("the winning approval can be activated");
+            assert!(activated.request.ticket_id.is_some());
+            assert_eq!(ticket_rows(&db).await, 1);
+            assert!(matches!(
+                activate_ticket_request(&db, request_id, user_id).await,
+                Err(ActivateTicketRequestError::AlreadyActivated)
+            ));
+            assert_eq!(ticket_rows(&db).await, 1);
+        } else {
+            let winner = denied.expect("the deny won");
+            assert_eq!(winner, row);
+            assert_eq!(row.status, TicketRequestStatus::Denied);
+            assert_eq!(row.resolved_by_user_id, Some(denier));
+            assert_eq!(row.deny_reason.as_deref(), Some("no"));
+            assert!(matches!(
+                activate_ticket_request(&db, request_id, user_id).await,
+                Err(ActivateTicketRequestError::NotFound)
+            ));
+            assert_eq!(ticket_rows(&db).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_approves_let_exactly_one_win_and_mint_one_ticket() {
+        let (db, config, user_id, _) = fixture().await;
+        let request_id = pending_duration_request(&db, &config, user_id).await;
+        let first_admin = UserId(Uuid::new_v4());
+        let second_admin = UserId(Uuid::new_v4());
+
+        let (first, second) = join_at_the_pending_write(
+            approve_ticket_request(&db, request_id, Some(first_admin)),
+            approve_ticket_request(&db, request_id, Some(second_admin)),
+        )
+        .await;
+        let first = first.expect("first approve query");
+        let second = second.expect("second approve query");
+        assert_eq!(u8::from(first.is_some()) + u8::from(second.is_some()), 1);
+
+        let row = TicketRequest::Entity::find_by_id(request_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let winner = first.xor(second).expect("one approval");
+        assert_eq!(winner, row);
+        assert_eq!(row.status, TicketRequestStatus::Approved);
+        assert!(row.deny_reason.is_none());
+        assert!(row.resolved_at.is_some());
+        assert!(
+            row.resolved_by_user_id == Some(first_admin)
+                || row.resolved_by_user_id == Some(second_admin)
+        );
+        assert_eq!(ticket_rows(&db).await, 0);
+
+        activate_ticket_request(&db, request_id, user_id)
+            .await
+            .expect("the winning approval can be activated");
+        assert_eq!(ticket_rows(&db).await, 1);
+        assert!(matches!(
+            activate_ticket_request(&db, request_id, user_id).await,
+            Err(ActivateTicketRequestError::AlreadyActivated)
+        ));
+        assert_eq!(ticket_rows(&db).await, 1);
     }
 }
