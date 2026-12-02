@@ -6,6 +6,10 @@
 //! exclusive; [`TicketAccess::expiry`] stays inclusive, matching tickets that
 //! predate windows.
 //!
+//! A fall-back fold is two absolute instants with the same civil clock, so a
+//! window that contains that clock matches both. A spring-forward gap is not
+//! an instant, so a window that sits only in the gap matches nothing.
+//!
 //! An unknown timezone or a schedule that cannot be interpreted denies access.
 //! A stored window is never treated as "always allowed" when its description
 //! is broken.
@@ -167,6 +171,9 @@ impl WeeklySchedule {
     }
 
     /// Whether `now` falls on a selected day and inside `[start, end)`.
+    ///
+    /// `now` is an absolute instant. Both instances of a fall-back hour share
+    /// a civil clock, so both match. A spring-forward gap has no instant.
     pub fn contains_instant(&self, now: OffsetDateTime) -> Result<bool, String> {
         let zoned = zoned_instant(now, &self.timezone)?;
         let day = ScheduleDay::from_jiff(zoned.weekday());
@@ -721,6 +728,71 @@ mod tests {
     }
 
     #[test]
+    fn fall_back_hour_matches_both_instances_of_that_civil_time() {
+        // 2026-10-25 Europe/Berlin: 03:00 CEST falls back to 02:00 CET.
+        // 00:30 UTC is the first 02:30 (CEST). 01:30 UTC is the second (CET).
+        let schedule = WeeklySchedule {
+            days: vec![ScheduleDay::Sun],
+            start: "02:15".into(),
+            end: "02:45".into(),
+            timezone: "Europe/Berlin".into(),
+        }
+        .canonical()
+        .unwrap();
+        let first = at("2026-10-25T00:30:00", "UTC");
+        let second = at("2026-10-25T01:30:00", "UTC");
+        assert_eq!(second - first, Duration::hours(1));
+        assert!(schedule.contains_instant(first).unwrap());
+        assert!(schedule.contains_instant(second).unwrap());
+        // 03:30 CET is after the window, on the offset that follows the fold.
+        assert!(
+            !(schedule
+                .contains_instant(at("2026-10-25T02:30:00", "UTC"))
+                .unwrap())
+        );
+        // A window that ends when the repeated hour starts matches neither instance.
+        let before = WeeklySchedule {
+            days: vec![ScheduleDay::Sun],
+            start: "01:00".into(),
+            end: "02:00".into(),
+            timezone: "Europe/Berlin".into(),
+        }
+        .canonical()
+        .unwrap();
+        assert!(!before.contains_instant(first).unwrap());
+        assert!(!before.contains_instant(second).unwrap());
+    }
+
+    #[test]
+    fn spring_forward_gap_is_not_inside_the_window() {
+        // 2026-03-29 Europe/Berlin: 02:00 CET jumps to 03:00 CEST.
+        // 02:15–02:45 never occurs, so neither neighbor of the gap is inside.
+        let gap_only = WeeklySchedule {
+            days: vec![ScheduleDay::Sun],
+            start: "02:15".into(),
+            end: "02:45".into(),
+            timezone: "Europe/Berlin".into(),
+        }
+        .canonical()
+        .unwrap();
+        let before_jump = at("2026-03-29T00:30:00", "UTC"); // 01:30 CET
+        let after_jump = at("2026-03-29T01:30:00", "UTC"); // 03:30 CEST
+        assert!(!gap_only.contains_instant(before_jump).unwrap());
+        assert!(!gap_only.contains_instant(after_jump).unwrap());
+
+        let around = WeeklySchedule {
+            days: vec![ScheduleDay::Sun],
+            start: "01:00".into(),
+            end: "04:00".into(),
+            timezone: "Europe/Berlin".into(),
+        }
+        .canonical()
+        .unwrap();
+        assert!(around.contains_instant(before_jump).unwrap());
+        assert!(around.contains_instant(after_jump).unwrap());
+    }
+
+    #[test]
     fn absolute_window_is_inclusive_at_both_ends() {
         let from = at("2026-03-02T09:30:00", "UTC");
         let until = at("2026-03-02T18:00:00", "UTC");
@@ -975,5 +1047,83 @@ mod tests {
             now,
         );
         assert!(both.unwrap_err().contains("not both"));
+    }
+
+    #[test]
+    fn recheck_refuses_a_window_longer_than_the_current_caps() {
+        let now = at("2026-04-01T08:00:00", "UTC");
+        let window = ResolvedWindow {
+            valid_from: Some(at("2026-04-01T09:00:00", "UTC")),
+            valid_until: Some(at("2026-04-01T12:00:00", "UTC")),
+            duration_seconds: Some(3 * 3600),
+            timezone: Some("UTC".into()),
+            schedule: None,
+        };
+        assert!(recheck_resolved_window(&window, limits(Some(8 * 3600), None), now).is_ok());
+        let tightened =
+            recheck_resolved_window(&window, limits(Some(3600), None), now).unwrap_err();
+        assert!(tightened.contains("exceeds maximum"), "{tightened}");
+
+        let ended = ResolvedWindow {
+            valid_until: Some(now - Duration::seconds(1)),
+            ..window
+        };
+        assert!(
+            recheck_resolved_window(&ended, limits(Some(8 * 3600), None), now)
+                .unwrap_err()
+                .contains("ended")
+        );
+
+        // 09:30–18:00 is 8.5 hours, over an 8 hour daily cap.
+        let long_day = ResolvedWindow {
+            valid_from: Some(now),
+            valid_until: Some(at("2026-04-08T08:00:00", "UTC")),
+            duration_seconds: None,
+            timezone: Some("Europe/Berlin".into()),
+            schedule: Some(weekday().canonical().unwrap()),
+        };
+        let daily =
+            recheck_resolved_window(&long_day, limits(Some(8 * 3600), Some(90 * 24 * 3600)), now)
+                .unwrap_err();
+        assert!(daily.contains("daily window"), "{daily}");
+
+        let mut short_day = weekday();
+        short_day.start = "09:00".into();
+        short_day.end = "11:00".into();
+        short_day.timezone = "UTC".into();
+        let short_day = short_day.canonical().unwrap();
+        let span = ResolvedWindow {
+            valid_from: Some(now),
+            valid_until: Some(now + Duration::days(7)),
+            duration_seconds: None,
+            timezone: Some("UTC".into()),
+            schedule: Some(short_day),
+        };
+        assert!(
+            recheck_resolved_window(&span, limits(Some(8 * 3600), Some(14 * 24 * 3600)), now)
+                .is_ok()
+        );
+        let span_error =
+            recheck_resolved_window(&span, limits(Some(8 * 3600), Some(24 * 3600)), now)
+                .unwrap_err();
+        assert!(span_error.contains("schedule exceeds"), "{span_error}");
+    }
+
+    #[test]
+    fn fixed_offset_zone_names_are_accepted() {
+        let resolved = resolve_access_window(
+            AccessWindowInput {
+                valid_from: Some(at("2026-04-01T10:00:00", "UTC")),
+                valid_until: Some(at("2026-04-01T12:00:00", "UTC")),
+                duration_seconds: None,
+                timezone: Some("Etc/GMT-5".into()),
+                schedule: None,
+            },
+            WindowPolicy::Admin,
+            limits(Some(8 * 3600), None),
+            at("2026-04-01T08:00:00", "UTC"),
+        )
+        .unwrap();
+        assert_eq!(resolved.timezone.as_deref(), Some("Etc/GMT-5"));
     }
 }
