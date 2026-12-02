@@ -10,6 +10,9 @@
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import { stringifyError } from 'common/errors'
     import { handleReauthError } from 'common/reauth'
+    import TicketWindowForm from 'common/TicketWindowForm.svelte'
+    import type { ScheduleDayId } from 'common/ticketWindow'
+    import { browserTimeZone, civilToDate } from 'common/ticketWindow'
     import { TargetKind } from 'gateway/lib/api'
     import { link } from 'svelte-spa-router'
     import { firstBy } from 'thenby'
@@ -23,6 +26,19 @@
     let selectedNumberOfUses: number | undefined = $state()
     let result: TicketAndSecret | undefined = $state()
     let selectedDescription: string = $state('')
+    let accessMode = $state<'duration' | 'window' | 'weekly'>('duration')
+    let timezone = $state(browserTimeZone())
+    let startCivil = $state('')
+    let endCivil = $state('')
+    let scheduleDays = $state<ScheduleDayId[]>([
+        'mon',
+        'tue',
+        'wed',
+        'thu',
+        'fri',
+    ])
+    let scheduleStart = $state('09:30')
+    let scheduleEnd = $state('18:00')
 
     async function load() {
         ;[targets, users] = await Promise.all([
@@ -42,13 +58,36 @@
             return
         }
         try {
+            const expiry =
+                accessMode === 'duration'
+                    ? selectedExpiry
+                        ? new Date(selectedExpiry)
+                        : undefined
+                    : endCivil
+                      ? civilToDate(endCivil, timezone)
+                      : undefined
+            const validFrom =
+                accessMode === 'duration'
+                    ? undefined
+                    : startCivil
+                      ? civilToDate(startCivil, timezone)
+                      : undefined
             result = await api.createTicket({
                 createTicketRequest: {
                     userId: selectedUser.id,
                     targetId: selectedTarget.id,
-                    expiry: selectedExpiry
-                        ? new Date(selectedExpiry)
-                        : undefined,
+                    expiry,
+                    validFrom,
+                    timezone: accessMode === 'duration' ? undefined : timezone,
+                    schedule:
+                        accessMode === 'weekly'
+                            ? {
+                                  days: scheduleDays,
+                                  start: scheduleStart,
+                                  end: scheduleEnd,
+                                  timezone,
+                              }
+                            : undefined,
                     numberOfUses: selectedNumberOfUses,
                     description: selectedDescription,
                 },
@@ -133,13 +172,32 @@
                 >
             </FormGroup>
 
-            <FormGroup floating label="Expiry (optional)">
-                <input
-                    type="datetime-local"
-                    bind:value={selectedExpiry}
-                    class="form-control"
-                >
-            </FormGroup>
+            {#if accessMode === 'duration'}
+                <FormGroup floating label="Expiry (optional)">
+                    <input
+                        type="datetime-local"
+                        bind:value={selectedExpiry}
+                        class="form-control"
+                    >
+                </FormGroup>
+            {/if}
+            <TicketWindowForm
+                bind:mode={accessMode}
+                bind:timezone
+                bind:startCivil
+                bind:endCivil
+                bind:days={scheduleDays}
+                bind:scheduleStart
+                bind:scheduleEnd
+                hideDurationField
+            />
+            {#if accessMode === 'duration'}
+                <p class="small text-muted">
+                    Leave the schedule on "Starts when activated" and set an
+                    expiry for the existing one-shot ticket. A weekly schedule
+                    needs an overall end.
+                </p>
+            {/if}
 
             <FormGroup floating label="Number of uses (optional)">
                 <input

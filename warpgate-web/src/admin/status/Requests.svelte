@@ -35,6 +35,8 @@
     import { errorStatus, stringifyError } from 'common/errors'
     import OnboardingHint from 'common/OnboardingHint.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
+    import TicketWindowSummary from 'common/TicketWindowSummary.svelte'
+    import { serverInfo } from 'gateway/lib/store'
     import Fa from 'svelte-fa'
 
     // One inbox entry, whichever kind of request produced it. `at` is the
@@ -315,11 +317,28 @@
                                 </strong>
                             </div>
                             <div class="small text-muted">
-                                {#if entry.ticket.requestedDurationSeconds}
+                                <TicketWindowSummary
+                                    validFrom={entry.ticket.validFrom}
+                                    validUntil={entry.ticket.validUntil}
+                                    timezone={entry.ticket.timezone}
+                                    schedule={entry.ticket.schedule}
+                                    durationSeconds={entry.ticket
+                                        .requestedDurationSeconds}
+                                />
+                                {#if entry.ticket.requestedDurationSeconds &&
+                                    !entry.ticket.validUntil}
                                     valid for
                                     {formatDurationAsHumantime(
                                         entry.ticket.requestedDurationSeconds,
                                     )}
+                                    after activation
+                                    {#if $serverInfo?.ticketApprovalGraceSeconds}
+                                        · activate within
+                                        {formatDurationAsHumantime(
+                                            $serverInfo.ticketApprovalGraceSeconds,
+                                        )}
+                                        of approval
+                                    {/if}
                                     ·
                                 {/if}
                                 <RelativeDate date={entry.ticket.created} />

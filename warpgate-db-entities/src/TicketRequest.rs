@@ -1,9 +1,9 @@
-use warpgate_common::{TargetId, UserId};
 use poem_openapi::{Enum, Object};
 use sea_orm::entity::prelude::*;
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
+use warpgate_common::{TargetId, UserId, WeeklySchedule};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Clone, Enum, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
@@ -15,6 +15,12 @@ pub enum TicketRequestStatus {
     Approved,
     #[sea_orm(string_value = "denied")]
     Denied,
+    /// An admin withdrew an approval before the user activated it.
+    #[sea_orm(string_value = "revoked")]
+    Revoked,
+    /// The window ended, or the activation grace period passed, before use.
+    #[sea_orm(string_value = "expired")]
+    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Object)]
@@ -26,6 +32,16 @@ pub struct Model {
     pub user_id: UserId,
     pub target_id: TargetId,
     pub requested_duration_seconds: Option<i64>,
+    /// Inclusive start of an absolute window. `None` when the ticket starts at activation.
+    pub valid_from: Option<OffsetDateTime>,
+    /// Inclusive end of an absolute window, or the overall end of a weekly schedule.
+    pub valid_until: Option<OffsetDateTime>,
+    /// IANA zone the requester used when choosing the window. Display only;
+    /// instants are stored in UTC.
+    #[sea_orm(column_type = "String(StringLen::N(64))", nullable)]
+    pub timezone: Option<String>,
+    #[sea_orm(column_type = "Json", nullable)]
+    pub schedule: Option<WeeklySchedule>,
     #[sea_orm(column_type = "Text")]
     pub description: String,
     pub status: TicketRequestStatus,

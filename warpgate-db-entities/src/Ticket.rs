@@ -3,7 +3,7 @@ use sea_orm::sea_query::ExprTrait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::hash_secret;
-use warpgate_common::{Secret, TargetId, UserId, WarpgateError};
+use warpgate_common::{Secret, TargetId, TicketAccess, UserId, WarpgateError, WeeklySchedule};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
@@ -37,7 +37,24 @@ pub struct Model {
     pub uses_left: Option<i16>,
     pub origin: TicketOrigin,
     pub expiry: Option<OffsetDateTime>,
+    /// Earliest instant at which the ticket may authenticate. `None` means
+    /// the ticket is usable as soon as it exists, subject to [`Self::expiry`]
+    /// and [`Self::schedule`].
+    pub valid_from: Option<OffsetDateTime>,
+    /// Weekly civil-time window. `None` means every day and hour until expiry.
+    #[sea_orm(column_type = "Json", nullable)]
+    pub schedule: Option<WeeklySchedule>,
     pub created: OffsetDateTime,
+}
+
+impl Model {
+    pub fn access(&self) -> TicketAccess {
+        TicketAccess {
+            valid_from: self.valid_from,
+            expiry: self.expiry,
+            schedule: self.schedule.clone(),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
