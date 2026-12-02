@@ -90,39 +90,55 @@ export function civilToDate(civil: string, timeZone: string): Date | undefined {
     ) {
         return undefined
     }
-    const utcGuess = Date.UTC(year, month - 1, day, hour, minute, 0)
-    const first = zoneOffsetMs(utcGuess, timeZone)
-    let instant = utcGuess - first
-    const second = zoneOffsetMs(instant, timeZone)
-    if (second !== first) {
-        instant = utcGuess - second
-    }
-    if (formatCivil(instant, timeZone) !== civil) {
+    try {
+        const utcGuess = Date.UTC(year, month - 1, day, hour, minute, 0)
+        const first = zoneOffsetMs(utcGuess, timeZone)
+        let instant = utcGuess - first
+        const second = zoneOffsetMs(instant, timeZone)
+        if (second !== first) {
+            instant = utcGuess - second
+        }
+        if (formatCivil(instant, timeZone) !== civil) {
+            return undefined
+        }
+        return new Date(instant)
+    } catch {
         return undefined
     }
-    return new Date(instant)
 }
 
 export function formatCivil(utcMs: number, timeZone: string): string {
-    const get = part(utcMs, timeZone)
-    const hour = get('hour') === '24' ? '00' : get('hour')
-    return `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}`
+    try {
+        const get = part(utcMs, timeZone)
+        const hour = get('hour') === '24' ? '00' : get('hour')
+        return `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}`
+    } catch {
+        return ''
+    }
 }
 
 export function formatInZone(date: Date, timeZone: string): string {
-    return new Intl.DateTimeFormat(undefined, {
-        timeZone,
-        dateStyle: 'medium',
-        timeStyle: 'short',
-    }).format(date)
+    try {
+        return new Intl.DateTimeFormat(undefined, {
+            timeZone,
+            dateStyle: 'medium',
+            timeStyle: 'short',
+        }).format(date)
+    } catch {
+        return date.toISOString()
+    }
 }
 
 export function formatTimeInZone(date: Date, timeZone: string): string {
-    return new Intl.DateTimeFormat(undefined, {
-        timeZone,
-        hour: '2-digit',
-        minute: '2-digit',
-    }).format(date)
+    try {
+        return new Intl.DateTimeFormat(undefined, {
+            timeZone,
+            hour: '2-digit',
+            minute: '2-digit',
+        }).format(date)
+    } catch {
+        return date.toISOString()
+    }
 }
 
 export function dayLabel(id: string): string {

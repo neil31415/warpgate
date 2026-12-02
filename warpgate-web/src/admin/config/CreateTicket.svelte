@@ -53,7 +53,42 @@
         error = await stringifyError(e)
     })
 
+    let formError = $derived.by(() => {
+        if (accessMode === 'duration') {
+            return undefined
+        }
+        const endMissing = !endCivil
+        const endInvalid = !!endCivil && !civilToDate(endCivil, timezone)
+        const startInvalid = !!startCivil && !civilToDate(startCivil, timezone)
+        if (accessMode === 'window') {
+            if (!startCivil || endMissing) {
+                return 'Choose a start and an end'
+            }
+            if (startInvalid || endInvalid) {
+                return `That time does not exist in ${timezone} (daylight-saving gap)`
+            }
+            return undefined
+        }
+        if (endMissing) {
+            return 'A weekly schedule needs an overall end'
+        }
+        if (endInvalid || startInvalid) {
+            return `That time does not exist in ${timezone} (daylight-saving gap)`
+        }
+        if (!scheduleDays.length) {
+            return 'Select at least one day'
+        }
+        if (scheduleEnd <= scheduleStart) {
+            return 'The daily window must end after it starts'
+        }
+        return undefined
+    })
+
     async function create() {
+        if (formError) {
+            error = formError
+            return
+        }
         if (!selectedTarget || !selectedUser) {
             return
         }
@@ -208,7 +243,11 @@
                 >
             </FormGroup>
 
-            <AsyncButton color="primary" click={create}>
+            {#if formError}
+                <p class="text-danger small">{formError}</p>
+            {/if}
+
+            <AsyncButton color="primary" click={create} disabled={!!formError}>
                 Create ticket
             </AsyncButton>
         </div>

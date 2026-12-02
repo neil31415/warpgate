@@ -29,6 +29,9 @@ pub const MIN_TICKET_DURATION_SECONDS: i64 = 60;
 /// How long an approved duration-only request stays activatable.
 pub const DEFAULT_APPROVAL_GRACE_SECONDS: i64 = 86_400;
 
+/// Longest grace the API accepts: 365 days. Larger values overflow `OffsetDateTime`.
+pub const MAX_APPROVAL_GRACE_SECONDS: i64 = 365 * 24 * 60 * 60;
+
 /// Default cap on how far a weekly schedule's overall expiry may sit from its start.
 pub const DEFAULT_MAX_SCHEDULE_SPAN_SECONDS: i64 = 90 * 24 * 60 * 60;
 
@@ -144,12 +147,12 @@ impl WeeklySchedule {
                 "a weekly window must end after it starts on the same day (overnight windows are not supported)".into(),
             );
         }
-        validate_timezone_name(&self.timezone)?;
+        let timezone = canonical_timezone(&self.timezone)?;
         Ok(Self {
             days: self.days,
             start: format_minute(start),
             end: format_minute(end),
-            timezone: self.timezone,
+            timezone,
         })
     }
 
@@ -329,6 +332,18 @@ pub fn resolve_access_window(
         return Err("valid_until must be after valid_from".into());
     }
 
+    // A timezone with no end would be stored on an unbounded ticket. The admin
+    // form can drop a blank or nonexistent civil time and still send the zone.
+    if timezone.is_some()
+        && valid_until.is_none()
+        && schedule.is_none()
+        && duration_seconds.is_none()
+    {
+        return Err(
+            "a timezone needs an end time (valid_until); refusing an unbounded ticket".into(),
+        );
+    }
+
     let windowed = valid_from.is_some() || schedule.is_some();
     if policy == WindowPolicy::SelfService && windowed && timezone.is_none() {
         return Err("timezone is required when a window or schedule is set".into());
@@ -436,33 +451,34 @@ fn unify_timezone(
     timezone: Option<String>,
     schedule: Option<&WeeklySchedule>,
 ) -> Result<Option<String>, String> {
-    match (
-        timezone,
-        schedule.map(|schedule| schedule.timezone.as_str()),
-    ) {
+    let given = timezone.as_deref().map(canonical_timezone).transpose()?;
+    let schedule_zone = schedule
+        .map(|schedule| canonical_timezone(&schedule.timezone))
+        .transpose()?;
+    match (given, schedule_zone) {
         (Some(given), Some(schedule)) if given != schedule => {
             Err("timezone does not match the schedule timezone".into())
         }
-        (Some(given), _) => {
-            validate_timezone_name(&given)?;
-            Ok(Some(given))
-        }
-        (None, Some(schedule)) => {
-            validate_timezone_name(schedule)?;
-            Ok(Some(schedule.to_string()))
-        }
+        (Some(given), _) => Ok(Some(given)),
+        (None, Some(schedule)) => Ok(Some(schedule)),
         (None, None) => Ok(None),
     }
 }
 
-fn validate_timezone_name(name: &str) -> Result<(), String> {
+/// A browser-usable IANA name. `Factory` and `Etc/Unknown` are in the tzdb but
+/// `Intl.DateTimeFormat` rejects them, which would crash the approval screen.
+fn canonical_timezone(name: &str) -> Result<String, String> {
     if name.is_empty() || name.chars().count() > MAX_TIMEZONE_LEN {
         return Err("timezone must be an IANA name such as Europe/Berlin".into());
     }
-    if TimeZone::get(name).is_err() {
+    let zone = TimeZone::get(name).map_err(|_| format!("unknown timezone {name}"))?;
+    let Some(iana) = zone.iana_name() else {
+        return Err(format!("unknown timezone {name}"));
+    };
+    if iana == "Factory" {
         return Err(format!("unknown timezone {name}"));
     }
-    Ok(())
+    Ok(iana.to_string())
 }
 
 fn check_duration(what: &str, seconds: i64, max: Option<i64>) -> Result<(), String> {
@@ -789,6 +805,58 @@ mod tests {
             access.denial(at("2026-01-12T12:00:00", "UTC")),
             Some(AccessDenial::OutsideWindow)
         );
+    }
+
+    #[test]
+    fn factory_and_unknown_zones_are_rejected() {
+        for name in ["Factory", "factory", "Etc/Unknown"] {
+            let error = resolve_access_window(
+                AccessWindowInput {
+                    valid_from: None,
+                    valid_until: Some(at("2026-06-01T00:00:00", "UTC")),
+                    duration_seconds: None,
+                    timezone: Some(name.into()),
+                    schedule: None,
+                },
+                WindowPolicy::Admin,
+                limits(None, None),
+                at("2026-03-01T00:00:00", "UTC"),
+            )
+            .unwrap_err();
+            assert!(error.contains("unknown timezone"), "{name}: {error}");
+        }
+        let resolved = resolve_access_window(
+            AccessWindowInput {
+                valid_from: None,
+                valid_until: Some(at("2026-06-01T00:00:00", "UTC")),
+                duration_seconds: None,
+                timezone: Some("europe/berlin".into()),
+                schedule: None,
+            },
+            WindowPolicy::Admin,
+            limits(None, None),
+            at("2026-03-01T00:00:00", "UTC"),
+        )
+        .unwrap();
+        assert_eq!(resolved.timezone.as_deref(), Some("Europe/Berlin"));
+    }
+
+    #[test]
+    fn a_timezone_without_an_end_is_not_an_unbounded_ticket() {
+        let error = resolve_access_window(
+            AccessWindowInput {
+                valid_from: None,
+                valid_until: None,
+                duration_seconds: None,
+                timezone: Some("Europe/Berlin".into()),
+                schedule: None,
+            },
+            WindowPolicy::Admin,
+            limits(None, None),
+            at("2026-03-01T00:00:00", "UTC"),
+        )
+        .unwrap_err();
+        assert!(error.contains("refusing an unbounded ticket"));
     }
 
     #[test]
