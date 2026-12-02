@@ -57,6 +57,7 @@ Full documentation is available at [warpgate.null.page](https://warpgate.null.pa
 * [Login Protection](https://warpgate.null.page/login-protection/) - Configure brute-force protection
 * [SSO](https://warpgate.null.page/sso/) - Single Sign-On with OpenID Connect
 * [Tickets](https://warpgate.null.page/tickets/) - Temporary access credentials
+* [Scheduled ticket windows](docs/scheduled-tickets.md) - One-time and weekly access windows (this fork)
 
 For `warpgate.yaml` file options, see the [configuration schema](config-schema.json).
 Setup-generated config files include a `yaml-language-server` schema reference for editor completion and validation.

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::{Future, FutureExt};
 use russh::keys::{PublicKey, PublicKeyBase64};
-use russh::server::ChannelOpenHandle;
+use russh::server::{ChannelOpenHandle, Handle};
 use russh::{ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Sig};
 use termcolor::Color;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -38,8 +38,8 @@ use warpgate_core::recordings::{
 };
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_and_spend_ticket,
-    authorize_for_target, authorize_for_target_by_name,
+    TargetAuthorization, TargetSessionStart, TicketGrant, WarpgateServerHandle,
+    authorize_and_spend_ticket, authorize_for_target, authorize_for_target_by_name,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -184,6 +184,9 @@ pub struct ServerSession {
     disconnect_token: CancellationToken,
     keyboard_interactive_state: Option<PendingKeyboardInteractiveAuth>,
     cached_successful_ticket_auth: Option<CachedSuccessfulTicketAuth>,
+    /// Available once the protocol task has started. Auth failure messages in
+    /// SSH cannot carry text, so a window rejection disconnects with the reason.
+    russh_handle: Arc<Mutex<Option<Handle>>>,
     allowed_auth_methods: MethodSet,
     /// Track the state of a client snooping around pre-auth
     probe: ProbeState,
@@ -304,6 +307,7 @@ impl ServerSession {
         mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
         mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
         client_closer: ClientCloser,
+        russh_handle: Arc<Mutex<Option<Handle>>>,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let id = server_handle.lock().await.user_session_id();
 
@@ -347,6 +351,7 @@ impl ServerSession {
             disconnect_token: CancellationToken::new(),
             keyboard_interactive_state: None,
             cached_successful_ticket_auth: None,
+            russh_handle,
             allowed_auth_methods: get_allowed_auth_methods(services).await?,
             probe: ProbeState::NoAttempt,
             client_closer: Some(client_closer),
@@ -2615,7 +2620,7 @@ impl ServerSession {
                 )
                 .await?
                 {
-                    Some(authorization) => {
+                    TicketGrant::Authorized(authorization) => {
                         info!(
                             "Authorized for {} with a ticket",
                             authorization.target().name
@@ -2626,10 +2631,48 @@ impl ServerSession {
 
                         Ok(AuthResult::Accepted { user_info })
                     }
-                    None => Ok(AuthResult::Rejected),
+                    TicketGrant::Denied { message } => {
+                        if let Some(message) = message {
+                            self.disconnect_with_reason(message).await;
+                        }
+                        Ok(AuthResult::Rejected)
+                    }
                 }
             }
         }
+    }
+
+    /// SSH userauth failure has no text field. A disconnect description is what
+    /// clients print (`Received disconnect from …: 11: outside allowed access window`).
+    async fn disconnect_with_reason(&self, message: &str) {
+        let handle = self.ssh_handle().await;
+        let Some(handle) = handle else {
+            warn!(
+                reason = message,
+                "Ticket rejected before the SSH handle was ready"
+            );
+            return;
+        };
+        if let Err(error) = handle
+            .disconnect(
+                russh::Disconnect::ByApplication,
+                message.to_string(),
+                String::new(),
+            )
+            .await
+        {
+            warn!(%error, reason = message, "Could not disconnect with a ticket reason");
+        }
+    }
+
+    async fn ssh_handle(&self) -> Option<Handle> {
+        for _ in 0..10 {
+            if let Some(handle) = self.russh_handle.lock().await.clone() {
+                return Some(handle);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.russh_handle.lock().await.clone()
     }
 
     async fn _auth_accept(

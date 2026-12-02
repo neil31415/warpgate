@@ -1,4 +1,5 @@
 import requests
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .api_client import admin_client, sdk
@@ -214,3 +215,82 @@ class TestHTTPUserAuthTicket:
         # The single-use ticket's grant survives the rotation
         response = victim.get(f"{url}/some/path", allow_redirects=False)
         assert response.status_code // 100 == 2
+
+    def test_ticket_outside_window_is_rejected(
+        self,
+        echo_server_port,
+        shared_wg: WarpgateProcess,
+    ):
+        """A ticket with a future start is refused with the window reason and does not proxy."""
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user = api.create_user(sdk.CreateUserRequest(username=f"user-{uuid4()}"))
+            echo_target = api.create_target(sdk.TargetDataRequest(
+                name=f"echo-{uuid4()}",
+                require_approval=False,
+                options=sdk.TargetOptions(sdk.TargetOptionsTargetHTTPOptions(
+                    kind="Http",
+                    headers={},
+                    url=f"http://localhost:{echo_server_port}",
+                    tls=sdk.Tls(mode=sdk.TlsMode.DISABLED, verify=False),
+                )),
+            ))
+            start = datetime.now(timezone.utc) + timedelta(hours=2)
+            end = start + timedelta(hours=1)
+            created = requests.post(
+                f"{url}/@warpgate/admin/api/tickets",
+                headers={"X-Warpgate-Token": "token-value"},
+                json={
+                    "username": user.username,
+                    "target_name": echo_target.name,
+                    "valid_from": start.isoformat(),
+                    "expiry": end.isoformat(),
+                    "timezone": "UTC",
+                },
+                verify=False,
+                timeout=10,
+            )
+            assert created.status_code == 201, created.text
+            secret = created.json()["secret"]
+            assert created.json()["ticket"]["valid_from"] is not None
+
+        response = requests.get(
+            f"{url}/some/path?warpgate-target={echo_target.name}",
+            headers={"Authorization": f"Warpgate {secret}"},
+            verify=False,
+            timeout=10,
+        )
+        assert response.status_code == 403
+        assert response.text == "outside allowed access window"
+
+        # A weekly window that is not today is the same rejection.
+        today = datetime.now(timezone.utc).strftime("%a").lower()[:3]
+        other = next(
+            day for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun") if day != today
+        )
+        scheduled = requests.post(
+            f"{url}/@warpgate/admin/api/tickets",
+            headers={"X-Warpgate-Token": "token-value"},
+            json={
+                "username": user.username,
+                "target_name": echo_target.name,
+                "expiry": (datetime.now(timezone.utc) + timedelta(days=6)).isoformat(),
+                "schedule": {
+                    "days": [other],
+                    "start": "00:00",
+                    "end": "23:59",
+                    "timezone": "UTC",
+                },
+            },
+            verify=False,
+            timeout=10,
+        )
+        assert scheduled.status_code == 201, scheduled.text
+        response = requests.get(
+            f"{url}/some/path?warpgate-target={echo_target.name}",
+            headers={"Authorization": f"Warpgate {scheduled.json()['secret']}"},
+            verify=False,
+            timeout=10,
+        )
+        assert response.status_code == 403
+        assert "outside allowed access window" in response.text

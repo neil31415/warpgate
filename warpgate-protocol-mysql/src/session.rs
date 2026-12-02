@@ -92,6 +92,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> DbAuthTransport for MySqlSession<
     async fn send_denied(&mut self) -> Result<(), MySqlError> {
         self.send_access_denied().await
     }
+
+    async fn send_denied_with_reason(&mut self, reason: Option<&str>) -> Result<(), MySqlError> {
+        self.send_error(1, reason.unwrap_or("Warpgate access denied"))
+            .await
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {

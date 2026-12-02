@@ -8,6 +8,7 @@ pub mod eventhub;
 pub mod fuzzy;
 pub mod helpers;
 pub mod http_headers;
+pub mod schedule;
 pub mod secrets;
 mod state;
 mod try_macro;
@@ -17,6 +18,11 @@ pub mod version;
 pub use config::*;
 pub use error::{UserFacingReason, WarpgateError, io_connect_reason};
 pub use helpers::password_policy::{PasswordPolicy, PasswordPolicyViolation, validate_password};
+pub use schedule::{
+    AccessDenial, AccessWindowInput, OUTSIDE_ALLOWED_ACCESS_WINDOW, ResolvedWindow, ScheduleDay,
+    TicketAccess, WeeklySchedule, WindowLimits, WindowPolicy, recheck_resolved_window,
+    resolve_access_window,
+};
 pub use secrets::{
     BackendType, MaybeSecretRef, SecretBackendConfig, SecretError, SecretRef, SecretResolver,
     StoredSecrets, VaultAppRoleAuth, VaultAuthConfig, VaultKubernetesAuth, VaultTokenAuth,

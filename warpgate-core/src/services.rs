@@ -141,6 +141,42 @@ impl Services {
         self.close_admitted_sessions(AdmittedSessions(ids)).await
     }
 
+    /// Ends sessions whose ticket is inside its overall expiry but outside a
+    /// start time or weekly schedule. Same sweep as role-access expiry, so an
+    /// open session stops within one interval of the window closing.
+    pub async fn close_sessions_outside_ticket_windows(&self) -> Result<(), WarpgateError> {
+        use warpgate_common::AccessDenial;
+
+        let now = OffsetDateTime::now_utc();
+        let candidates = Ticket::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(Ticket::Column::ValidFrom.is_not_null())
+                    .add(Ticket::Column::Schedule.is_not_null()),
+            )
+            .all(&self.db)
+            .await?;
+        let closed: Vec<Uuid> = candidates
+            .iter()
+            .filter(|ticket| {
+                matches!(
+                    ticket.access().denial(now),
+                    Some(AccessDenial::OutsideWindow)
+                )
+            })
+            .map(|ticket| ticket.id)
+            .collect();
+        if closed.is_empty() {
+            return Ok(());
+        }
+        let ids = TargetSession::open_user_sessions_admitted_by_tickets(
+            &self.db,
+            Ticket::Column::Id.is_in(closed),
+        )
+        .await?;
+        self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
     /// Close sessions whose role-based access has ended: their user no longer
     /// holds an active role assignment (not expired, not revoked) that grants
     /// the target. Includes sessions admitted by tickets that require role
@@ -291,6 +327,14 @@ impl Services {
                     interval.tick().await;
                     if let Err(error) = services.close_sessions_of_expired_tickets().await {
                         warn!("Failed to close sessions of expired tickets: {error}");
+                    }
+                    if let Err(error) = services.close_sessions_outside_ticket_windows().await {
+                        warn!("Failed to close sessions outside ticket windows: {error}");
+                    }
+                    if let Err(error) =
+                        crate::ticket_requests::expire_lapsed_ticket_requests(&services.db).await
+                    {
+                        warn!("Failed to expire lapsed ticket requests: {error}");
                     }
                     if let Err(error) = services.close_sessions_without_role_access().await {
                         warn!("Failed to close sessions without role access: {error}");

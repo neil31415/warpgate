@@ -129,6 +129,8 @@ struct ParameterValues {
     pub ticket_max_uses: Option<i16>,
     pub ticket_require_description: bool,
     pub ticket_request_show_all_targets: bool,
+    pub ticket_approval_grace_seconds: i64,
+    pub ticket_max_schedule_span_seconds: Option<i64>,
     pub target_click_action: Parameters::TargetClickAction,
     pub open_targets_in_new_tab: Parameters::OpenTargetsInNewTabMode,
     pub show_session_menu: bool,
@@ -192,6 +194,8 @@ impl ParameterValues {
             ticket_max_uses: parameters.ticket_max_uses,
             ticket_require_description: parameters.ticket_require_description,
             ticket_request_show_all_targets: parameters.ticket_request_show_all_targets,
+            ticket_approval_grace_seconds: parameters.ticket_approval_grace_seconds,
+            ticket_max_schedule_span_seconds: parameters.ticket_max_schedule_span_seconds,
             target_click_action: parameters.target_click_action,
             open_targets_in_new_tab: parameters.open_targets_in_new_tab,
             show_session_menu: parameters.show_session_menu,
@@ -303,6 +307,10 @@ struct ParameterUpdate {
     pub ticket_max_uses: Option<Option<i16>>,
     pub ticket_require_description: Option<bool>,
     pub ticket_request_show_all_targets: Option<bool>,
+    #[oai(validator(minimum(value = "60")))]
+    pub ticket_approval_grace_seconds: Option<i64>,
+    #[oai(deserialize_with = "parse_nullable", validator(minimum(value = "60")))]
+    pub ticket_max_schedule_span_seconds: Option<Option<i64>>,
     pub target_click_action: Option<Parameters::TargetClickAction>,
     pub open_targets_in_new_tab: Option<Parameters::OpenTargetsInNewTabMode>,
     pub show_session_menu: Option<bool>,
@@ -537,6 +545,10 @@ impl Api {
         parameters.ticket_require_description = body.ticket_require_description.map_or(NotSet, Set);
         parameters.ticket_request_show_all_targets =
             body.ticket_request_show_all_targets.map_or(NotSet, Set);
+        parameters.ticket_approval_grace_seconds =
+            body.ticket_approval_grace_seconds.map_or(NotSet, Set);
+        parameters.ticket_max_schedule_span_seconds =
+            body.ticket_max_schedule_span_seconds.map_or(NotSet, Set);
         parameters.target_click_action = body.target_click_action.map_or(NotSet, Set);
         parameters.open_targets_in_new_tab = body.open_targets_in_new_tab.map_or(NotSet, Set);
         parameters.show_session_menu = body.show_session_menu.map_or(NotSet, Set);
