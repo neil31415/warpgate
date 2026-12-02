@@ -391,11 +391,16 @@ pub async fn approve_ticket_request(
         return Err(WarpgateError::from(anyhow!("Target no longer exists")));
     }
 
-    // The approver is about to bind the stored window. Refuse one that has
-    // already closed so the approval cannot be activated later.
+    // The approver is about to bind the stored window. A window that has
+    // already closed is expired here, not only by the sweep, so it cannot be
+    // approved into a credential that activation would then have to reject.
+    let now = OffsetDateTime::now_utc();
     if let Some(until) = request.valid_until
-        && until < OffsetDateTime::now_utc()
+        && until < now
     {
+        let mut active: TicketRequest::ActiveModel = request.into();
+        active.status = Set(TicketRequestStatus::Expired);
+        active.update(db_conn).await?;
         return Err(WarpgateError::InvalidRequest(
             "the access window has already ended".into(),
         ));
@@ -1106,6 +1111,260 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("already ended"));
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(request_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Expired
+        );
+        assert!(
+            approve_ticket_request(&db, request_id, Some(user_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_expires_when_its_window_ends() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() - Duration::minutes(30);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(start + Duration::hours(1)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "still pending".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.request.status, TicketRequestStatus::Pending);
+        let request_id = created.request.id;
+        let mut row: TicketRequest::ActiveModel = created.request.into();
+        row.valid_until = Set(Some(OffsetDateTime::now_utc() - Duration::seconds(5)));
+        row.update(&db).await.unwrap();
+
+        assert!(expire_lapsed_ticket_requests(&db).await.unwrap() >= 1);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(request_id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Expired
+        );
+        assert!(
+            approve_ticket_request(&db, request_id, Some(user_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn set_caps(
+        db: &sea_orm::DatabaseConnection,
+        max_duration_seconds: Option<i64>,
+        max_schedule_span_seconds: Option<i64>,
+    ) {
+        let mut policy: Parameters::ActiveModel = Parameters::Entity::get(db).await.unwrap().into();
+        policy.ticket_max_duration_seconds = Set(max_duration_seconds);
+        policy.ticket_max_schedule_span_seconds = Set(max_schedule_span_seconds);
+        policy.update(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_window_that_exceeds_a_tightened_cap() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() + Duration::hours(1);
+        let end = start + Duration::hours(2);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(end),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "two hours".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The window was legal under the 8h cap. A later 1h cap must not mint it.
+        set_caps(&db, Some(3600), Some(14 * 24 * 3600)).await;
+        let message = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("exceeds maximum")),
+            "activation should refuse a window past the tightened cap, got {message:?}"
+        );
+        assert!(
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ticket_id
+                .is_none()
+        );
+        assert!(Ticket::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_schedule_that_exceeds_a_tightened_span_cap() {
+        let (db, config, user_id, _) = fixture().await;
+        let schedule = WeeklySchedule {
+            days: vec![
+                ScheduleDay::Mon,
+                ScheduleDay::Tue,
+                ScheduleDay::Wed,
+                ScheduleDay::Thu,
+                ScheduleDay::Fri,
+                ScheduleDay::Sat,
+                ScheduleDay::Sun,
+            ],
+            start: "09:00".into(),
+            end: "11:00".into(),
+            timezone: "UTC".into(),
+        };
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: None,
+                valid_until: Some(OffsetDateTime::now_utc() + Duration::days(5)),
+                timezone: Some("UTC".into()),
+                schedule: Some(schedule),
+                description: "five days".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        set_caps(&db, Some(8 * 3600), Some(24 * 3600)).await;
+        let message = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("schedule exceeds")),
+            "activation should refuse a schedule past the tightened span, got {message:?}"
+        );
+        assert!(Ticket::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_still_mints_a_window_that_fits_the_tightened_cap() {
+        let (db, config, user_id, _) = fixture().await;
+        let start = OffsetDateTime::now_utc() + Duration::hours(1);
+        let end = start + Duration::hours(2);
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(start),
+                valid_until: Some(end),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "still fits".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        set_caps(&db, Some(3 * 3600), Some(14 * 24 * 3600)).await;
+        let activated = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .unwrap();
+        let ticket = Ticket::Entity::find_by_id(activated.request.ticket_id.unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.valid_from, Some(start));
+        assert_eq!(ticket.expiry, Some(end));
+    }
+
+    #[tokio::test]
+    async fn a_lowered_duration_cap_shortens_a_duration_only_ticket() {
+        let (db, config, user_id, _) = fixture().await;
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(2 * 3600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "two hours from activation".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        set_caps(&db, Some(3600), Some(14 * 24 * 3600)).await;
+        let activated = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .unwrap();
+        let ticket = Ticket::Entity::find_by_id(activated.request.ticket_id.unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = (ticket.expiry.unwrap() - OffsetDateTime::now_utc()).whole_seconds();
+        assert!(
+            (1..3601).contains(&remaining),
+            "minted {remaining}s, which is longer than the tightened cap"
+        );
     }
 
     #[tokio::test]
