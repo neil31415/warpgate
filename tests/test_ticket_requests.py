@@ -25,9 +25,19 @@ def _default_params(**overrides):
 
 
 def _disable_self_service(url):
-    """Reset self-service to disabled state."""
+    """Reset self-service, and put the duration cap back to the install default.
+
+    The cap lives on the shared Warpgate process. A test that lowers it to
+    7200s has to restore 8 hours, or a later file on the same xdist worker
+    rejects a 4-hour schedule.
+    """
     with admin_client(url) as api:
-        api.update_parameters(_default_params(ticket_self_service_enabled=False))
+        api.update_parameters(
+            _default_params(
+                ticket_self_service_enabled=False,
+                ticket_max_duration_seconds=8 * 3600,
+            )
+        )
 
 
 class TestTicketRequests:
