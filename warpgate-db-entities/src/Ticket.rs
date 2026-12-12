@@ -87,7 +87,18 @@ impl Related<super::Target::Entity> for Entity {
     }
 }
 
-impl ActiveModelBehavior for ActiveModel {}
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    async fn before_save<C>(mut self, _db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        self.expiry = crate::instant::utc_option(self.expiry);
+        self.valid_from = crate::instant::utc_option(self.valid_from);
+        self.created = crate::instant::utc_required(self.created);
+        Ok(self)
+    }
+}
 
 /// Atomic use spend
 ///

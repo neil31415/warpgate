@@ -42,9 +42,13 @@ impl Entity {
         Condition::all()
             .add(Expr::col((table.clone(), Column::RevokedAt)).is_null())
             .add(
-                Expr::col((table.clone(), Column::ExpiresAt))
-                    .is_null()
-                    .or(Expr::col((table, Column::ExpiresAt)).gt(OffsetDateTime::now_utc())),
+                Expr::col((table.clone(), Column::ExpiresAt)).is_null().or(
+                    crate::instant::instant_after(
+                        crate::instant::current_backend(),
+                        Expr::col((table, Column::ExpiresAt)),
+                        OffsetDateTime::now_utc(),
+                    ),
+                ),
             )
     }
 
@@ -110,7 +114,18 @@ impl RelationTrait for Relation {
     }
 }
 
-impl ActiveModelBehavior for ActiveModel {}
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    async fn before_save<C>(mut self, _db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        self.granted_at = crate::instant::utc_option(self.granted_at);
+        self.expires_at = crate::instant::utc_option(self.expires_at);
+        self.revoked_at = crate::instant::utc_option(self.revoked_at);
+        Ok(self)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -131,6 +146,10 @@ mod tests {
         for sql in queries {
             assert!(sql.contains(r#""user_roles"."revoked_at" IS NULL"#), "{sql}");
             assert!(sql.contains(r#""user_roles"."expires_at" IS NULL"#), "{sql}");
+            assert!(
+                sql.contains("unixepoch"),
+                "expiry must be an instant, not text order: {sql}"
+            );
         }
     }
 }

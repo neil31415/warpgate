@@ -52,6 +52,8 @@ macro_rules! declare_modules {
 
 with_every_entity!(declare_modules);
 
+pub mod instant;
+
 /// SQLite fails a read transaction's first write without waiting for the busy
 /// timeout if another connection has written since. `BEGIN IMMEDIATE` takes
 /// the write lock up front, so writers queue. Other backends ignore the mode

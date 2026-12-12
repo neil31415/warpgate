@@ -1,5 +1,7 @@
 # Bastion update: scheduled-ticket expiry
 
+This plan is not the deploy candidate. The v0.32.0 rebase, including this fix and Tess's review of it, is in `docs/neil/update-plan-v0.32.0.md`.
+
 Tess reviews this plan and the pull request before Neil copies anything onto the bastion. Neil does the live update himself. Do not deploy until Tess says the build is ready.
 
 The change is a new `warpgate` binary only. There is no database migration. The two requests that already show Expired stay Expired; recreate them if that window is still needed.

@@ -93,4 +93,16 @@ impl Related<super::Ticket::Entity> for Entity {
     }
 }
 
-impl ActiveModelBehavior for ActiveModel {}
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    async fn before_save<C>(mut self, _db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        self.valid_from = crate::instant::utc_option(self.valid_from);
+        self.valid_until = crate::instant::utc_option(self.valid_until);
+        self.created = crate::instant::utc_required(self.created);
+        self.resolved_at = crate::instant::utc_option(self.resolved_at);
+        Ok(self)
+    }
+}

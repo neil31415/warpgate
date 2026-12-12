@@ -377,7 +377,9 @@ pub enum TicketCheck {
     Valid(ValidatedTicket),
     /// `message` is set only when the secret matched a ticket and the refusal
     /// is safe to show its holder.
-    Denied { message: Option<&'static str> },
+    Denied {
+        message: Option<&'static str>,
+    },
 }
 
 impl TicketCheck {
@@ -896,8 +898,8 @@ mod tests {
             Protocol::Http,
             &PostQuantumPolicy::default(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert!(
             matches!(
                 denied,
@@ -942,10 +944,10 @@ mod tests {
                 Protocol::Http,
                 &PostQuantumPolicy::default(),
             )
-                .await
-                .unwrap()
-                .valid()
-                .is_some()
+            .await
+            .unwrap()
+            .valid()
+            .is_some()
         );
 
         let schedule = WeeklySchedule {
@@ -988,8 +990,8 @@ mod tests {
             Protocol::Http,
             &PostQuantumPolicy::default(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         if open {
             assert!(check.valid().is_some());
         } else {

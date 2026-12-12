@@ -412,7 +412,7 @@ class TestTicketWindows:
             assert request["timezone"] == "America/New_York"
             stored_end = datetime.fromisoformat(request["valid_until"])
             assert stored_end == end
-            assert stored_end.utcoffset() == timedelta(hours=-5)
+            assert stored_end.utcoffset() == timedelta(0)
 
             admin = _admin(url)
             approved = admin.post(
@@ -428,6 +428,66 @@ class TestTicketWindows:
             row = _ticket_request(admin, url, request_id)
             assert row["status"] == "Approved", row
             assert row.get("ticket_id") is None
+        finally:
+            with admin_client(url) as api:
+                api.update_parameters(_params(ticket_self_service_enabled=False))
+
+    def test_positive_offset_window_expires_at_the_true_end(
+        self,
+        echo_server_port,
+        shared_wg: WarpgateProcess,
+    ):
+        """A +05:30 end that has already passed must not stay approved.
+
+        Text order would keep `wall-clock+05:30` until that clock matches UTC.
+        The row is written as UTC, then stamped back to offset text the way a
+        neil2 database still holds it, and the sweep expires it.
+        """
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target = _setup(api, echo_server_port)
+            api.update_parameters(_params())
+
+        try:
+            session = _login(url, user.username)
+            india = timezone(timedelta(hours=5, minutes=30))
+            now = datetime.now(timezone.utc)
+            start = (now + timedelta(hours=4)).astimezone(india).replace(microsecond=0)
+            end = (now + timedelta(hours=5)).astimezone(india).replace(microsecond=0)
+            created = session.post(
+                f"{url}/@warpgate/api/ticket-requests",
+                json={
+                    "target_name": target.name,
+                    "valid_from": start.isoformat(timespec="seconds"),
+                    "valid_until": end.isoformat(timespec="seconds"),
+                    "timezone": "Asia/Kolkata",
+                    "description": "india window",
+                },
+            )
+            assert created.status_code == 201, created.text
+            request_id = created.json()["request"]["id"]
+            stored_end = datetime.fromisoformat(created.json()["request"]["valid_until"])
+            assert stored_end == end
+            assert stored_end.utcoffset() == timedelta(0)
+
+            admin = _admin(url)
+            approved = admin.post(
+                f"{url}/@warpgate/admin/api/ticket-requests/{request_id}/approve"
+            )
+            assert approved.status_code == 200, approved.text
+
+            ended = (now - timedelta(hours=1)).astimezone(india).replace(microsecond=0)
+            with open_wg_sqlite_db(shared_wg.config_path) as db:
+                updated = db.execute(
+                    "UPDATE ticket_requests SET valid_until = ? WHERE description = ?",
+                    (ended.isoformat(timespec="seconds"), "india window"),
+                )
+                assert updated.rowcount == 1
+                db.commit()
+
+            time.sleep(8)
+            row = _ticket_request(admin, url, request_id)
+            assert row["status"] == "Expired", row
         finally:
             with admin_client(url) as api:
                 api.update_parameters(_params(ticket_self_service_enabled=False))

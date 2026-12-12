@@ -958,7 +958,7 @@ mod tests {
         .await
         .unwrap();
 
-        let config = Arc::new(DatabaseConfigProvider::new(&db).into());
+        let config = Arc::new(DatabaseConfigProvider::without_policy(&db).into());
         (db, config, user_id, "web".into())
     }
 
@@ -1917,6 +1917,14 @@ mod tests {
         instant.to_offset(UtcOffset::from_hms(-5, 0, 0).unwrap())
     }
 
+    fn at_offset(instant: OffsetDateTime, hours: i8, minutes: i8) -> OffsetDateTime {
+        instant.to_offset(UtcOffset::from_hms(hours, minutes, 0).unwrap())
+    }
+
+    fn as_utc_text(instant: OffsetDateTime) -> String {
+        instant.to_offset(UtcOffset::UTC).format(&Rfc3339).unwrap()
+    }
+
     /// What SQLite's bare `<` does with the stored text, next to `unixepoch`.
     async fn stored_until_compared_with_now(
         db: &sea_orm::DatabaseConnection,
@@ -1990,22 +1998,20 @@ mod tests {
             created.request.valid_until.unwrap().unix_timestamp(),
             until.unix_timestamp()
         );
-        assert_eq!(created.request.valid_from.unwrap().offset(), from.offset());
+        assert_eq!(created.request.valid_from.unwrap().offset(), UtcOffset::UTC);
         assert_eq!(
             created.request.valid_until.unwrap().offset(),
-            until.offset()
+            UtcOffset::UTC
         );
 
         let (stored, text_lt, instant_lt) = stored_until_compared_with_now(&db).await;
-        assert_eq!(stored, until.format(&Rfc3339).unwrap(), "{stored}");
+        let stored_as_utc = as_utc_text(until);
+        assert_eq!(stored, stored_as_utc, "{stored}");
         assert!(
-            stored.contains("-05:00"),
-            "the offset has to survive into sqlite, got {stored}"
+            stored.ends_with('Z'),
+            "writes are normalised to UTC, got {stored}"
         );
-        assert_eq!(
-            text_lt, 1,
-            "bare text compare treats the wall clock as UTC and would expire now"
-        );
+        assert_eq!(text_lt, 0, "a UTC write is not expired by text order");
         assert_eq!(instant_lt, 0, "the true end is still five hours away");
 
         let approved = approve_ticket_request(&db, created.request.id, Some(user_id))
@@ -2043,7 +2049,7 @@ mod tests {
             ticket.expiry.unwrap().unix_timestamp(),
             until.unix_timestamp()
         );
-        assert_eq!(ticket.valid_from.unwrap().offset(), from.offset());
+        assert_eq!(ticket.valid_from.unwrap().offset(), UtcOffset::UTC);
         let access = ticket.access();
         assert_eq!(
             access.denial(OffsetDateTime::now_utc()),
@@ -2104,7 +2110,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.valid_until.unwrap().offset().whole_hours(), -5);
+        assert_eq!(stored.valid_until.unwrap().offset().whole_hours(), 0);
         assert!(stored.valid_until.unwrap() < OffsetDateTime::now_utc());
 
         assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 1);
@@ -2250,5 +2256,377 @@ mod tests {
             .collect();
         assert_eq!(expired, vec![past]);
         assert_ne!(future, past);
+    }
+
+    async fn write_column_text(db: &sea_orm::DatabaseConnection, sql_prefix: &str, text: &str) {
+        db.execute_unprepared(&format!("{sql_prefix} '{text}'"))
+            .await
+            .unwrap();
+    }
+
+    /// Rows already on disk keep their offset. `-05:00` would expire early under
+    /// text order; `+05:30` would expire late. `unixepoch` truncates to a whole
+    /// second, so these windows sit hours away from `now`, not inside that second.
+    #[tokio::test]
+    async fn legacy_offsets_malformed_text_and_api_token_and_role_expiry() {
+        use warpgate_db_entities::{ApiToken, Role, UserRoleAssignment};
+
+        let (db, config, user_id, _) = fixture().await;
+        let version: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT sqlite_version()".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        let mut parts = version.split('.');
+        let major: u32 = parts.next().unwrap().parse().unwrap();
+        let minor: u32 = parts.next().unwrap().parse().unwrap();
+        assert!(
+            major > 3 || (major == 3 && minor >= 38),
+            "unixepoch needs SQLite 3.38 or newer, linked {version}"
+        );
+        eprintln!("linked sqlite {version}");
+
+        let now = OffsetDateTime::now_utc();
+        let eastern = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(at_eastern(now + Duration::hours(4))),
+                valid_until: Some(at_eastern(now + Duration::hours(5))),
+                timezone: Some("America/New_York".into()),
+                schedule: None,
+                description: "legacy eastern".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, eastern.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        // Put the pre-normalisation text back, the shape neil2 already stored.
+        let eastern_text = at_eastern(now + Duration::hours(5))
+            .format(&Rfc3339)
+            .unwrap();
+        write_column_text(
+            &db,
+            "UPDATE ticket_requests SET valid_until =",
+            &eastern_text,
+        )
+        .await;
+        let (stored, text_lt, instant_lt) = stored_until_compared_with_now(&db).await;
+        assert!(stored.contains("-05:00"), "{stored}");
+        assert_eq!(text_lt, 1, "text order would expire the eastern window now");
+        assert_eq!(instant_lt, 0);
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 0);
+
+        // +05:30 whose real end is an hour ago. Its wall clock is still ahead of
+        // UTC, so text order would leave it approved.
+        let india = at_offset(now - Duration::hours(1), 5, 30);
+        write_column_text(
+            &db,
+            "UPDATE ticket_requests SET valid_until =",
+            &india.format(&Rfc3339).unwrap(),
+        )
+        .await;
+        let (stored, text_lt, instant_lt) = stored_until_compared_with_now(&db).await;
+        assert!(stored.contains("+05:30"), "{stored}");
+        assert_eq!(
+            text_lt, 0,
+            "text order would keep a +05:30 window that has ended"
+        );
+        assert_eq!(instant_lt, 1);
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 1);
+
+        // A fresh Z window, then garbage text, which must fail closed.
+        let fresh = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(now + Duration::hours(1)),
+                valid_until: Some(now + Duration::hours(2)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "zulu".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, fresh.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        write_column_text(
+            &db,
+            "UPDATE ticket_requests SET valid_until =",
+            "not-a-timestamp",
+        )
+        .await;
+        // The eastern row is already expired; this one must join it.
+        // The row cannot be loaded through the ORM: its timestamp does not decode.
+        assert!(expire_lapsed_ticket_requests(&db).await.unwrap() >= 1);
+        let status: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT status FROM ticket_requests WHERE description = 'zulu'".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(status, "expired");
+
+        let open_ended = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "no end".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, open_ended.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(open_ended.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Approved,
+            "a null end is not an unreadable timestamp"
+        );
+
+        // Session close: +05:30 already ended, -05:00 still open, garbage closed.
+        let future =
+            crate::approvals::tests::seed_ticket(&db, None, Some(now + Duration::hours(5))).await;
+        let late =
+            crate::approvals::tests::seed_ticket(&db, None, Some(now + Duration::hours(5))).await;
+        let garbage =
+            crate::approvals::tests::seed_ticket(&db, None, Some(now + Duration::hours(5))).await;
+        stamp_ticket(
+            &db,
+            future,
+            &at_eastern(now + Duration::hours(5))
+                .format(&Rfc3339)
+                .unwrap(),
+        )
+        .await;
+        stamp_ticket(
+            &db,
+            late,
+            &at_offset(now - Duration::hours(1), 5, 30)
+                .format(&Rfc3339)
+                .unwrap(),
+        )
+        .await;
+        stamp_ticket(&db, garbage, "not-a-timestamp").await;
+        let expired = expired_ticket_ids(&db).await;
+        assert!(!expired.contains(&future), "eastern window is still open");
+        assert!(expired.contains(&late), "+05:30 window has ended");
+        assert!(
+            expired.contains(&garbage),
+            "unreadable expiry closes the session"
+        );
+
+        // Retention keeps a still-open offset and drops garbage.
+        let kept = retained_ticket_ids(&db).await;
+        assert!(kept.contains(&future));
+        assert!(!kept.contains(&garbage));
+        assert!(!kept.contains(&late));
+
+        // API token: a +05:30 expiry an hour ago must not validate.
+        let token_id = Uuid::new_v4();
+        ApiToken::ActiveModel {
+            id: Set(token_id),
+            user_id: Set(user_id),
+            label: Set("nova".into()),
+            secret_hash: Set("hash".into()),
+            created: Set(now),
+            expiry: Set(at_offset(now + Duration::hours(2), 5, 30)),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let stored_expiry: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT expiry FROM api_tokens".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert!(stored_expiry.ends_with('Z'), "{stored_expiry}");
+        stamp_api_token(
+            &db,
+            &at_offset(now - Duration::hours(1), 5, 30)
+                .format(&Rfc3339)
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            live_api_tokens(&db).await.is_empty(),
+            "a +05:30 expiry in the past must not stay valid"
+        );
+        stamp_api_token(
+            &db,
+            &at_eastern(now + Duration::hours(3))
+                .format(&Rfc3339)
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(live_api_tokens(&db).await, vec![token_id]);
+
+        let role_id = warpgate_common::RoleId(Uuid::new_v4());
+        Role::ActiveModel {
+            id: Set(role_id),
+            name: Set("ops".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            provider: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(Some(now)),
+            expires_at: Set(Some(at_offset(now - Duration::hours(2), 5, 30))),
+            revoked_at: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        // before_save stored UTC, which is already in the past, so it is inactive.
+        assert!(
+            UserRoleAssignment::Entity::find_active()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Restore a +05:30 text whose wall clock is still in the future.
+        db.execute_unprepared(&format!(
+            "UPDATE user_roles SET expires_at = '{}'",
+            at_offset(now - Duration::hours(2), 5, 30)
+                .format(&Rfc3339)
+                .unwrap()
+        ))
+        .await
+        .unwrap();
+        let row = UserRoleAssignment::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.expired(), "the loaded instant is in the past");
+        assert!(
+            UserRoleAssignment::Entity::find_active()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "SQL must agree with Model::expired"
+        );
+    }
+
+    async fn stamp_ticket(db: &sea_orm::DatabaseConnection, id: Uuid, text: &str) {
+        Ticket::Entity::update_many()
+            .col_expr(
+                Ticket::Column::Expiry,
+                sea_orm::sea_query::Expr::cust_with_values("?", [text.to_owned()]),
+            )
+            .filter(Ticket::Column::Id.eq(id))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    async fn expired_ticket_ids(db: &sea_orm::DatabaseConnection) -> Vec<Uuid> {
+        // Raw id-only query: a malformed expiry cannot be decoded by the ORM,
+        // and that is the row this predicate is supposed to select.
+        let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        db.query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            r#"SELECT id FROM tickets
+               WHERE (expiry IS NOT NULL AND unixepoch(expiry) IS NULL)
+                  OR unixepoch(expiry) < unixepoch(?)"#,
+            [now.into()],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get_by_index::<Uuid>(0).unwrap())
+        .collect()
+    }
+
+    async fn retained_ticket_ids(db: &sea_orm::DatabaseConnection) -> Vec<Uuid> {
+        let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        db.query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            r#"SELECT id FROM tickets
+               WHERE expiry IS NULL
+                  OR (unixepoch(expiry) IS NOT NULL AND unixepoch(expiry) > unixepoch(?))"#,
+            [now.into()],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get_by_index::<Uuid>(0).unwrap())
+        .collect()
+    }
+
+    async fn stamp_api_token(db: &sea_orm::DatabaseConnection, text: &str) {
+        warpgate_db_entities::ApiToken::Entity::update_many()
+            .col_expr(
+                warpgate_db_entities::ApiToken::Column::Expiry,
+                sea_orm::sea_query::Expr::cust_with_values("?", [text.to_owned()]),
+            )
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    async fn live_api_tokens(db: &sea_orm::DatabaseConnection) -> Vec<Uuid> {
+        warpgate_db_entities::ApiToken::Entity::find()
+            .filter(crate::db::instant_after(
+                db.get_database_backend(),
+                sea_orm::sea_query::Expr::col(warpgate_db_entities::ApiToken::Column::Expiry),
+                OffsetDateTime::now_utc(),
+            ))
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|token| token.id)
+            .collect()
     }
 }
