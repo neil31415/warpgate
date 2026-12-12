@@ -12,7 +12,7 @@ use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_common_http::errors::bad_request;
 use warpgate_core::ticket_requests::{
     ActivateTicketRequestError, CreateTicketRequestError, CreateTicketRequestParams,
-    activate_ticket_request, create_ticket_request,
+    activate_ticket_request, create_ticket_request, list_user_ticket_requests, load_ticket_request,
 };
 use warpgate_db_entities::{Target, Ticket, TicketRequest};
 
@@ -249,11 +249,7 @@ impl Api {
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
-        let requests = TicketRequest::Entity::find()
-            .filter(TicketRequest::Column::UserId.eq(user_model.id))
-            .order_by_desc(TicketRequest::Column::Created)
-            .all(db)
-            .await?;
+        let requests = list_user_ticket_requests(db, user_model.id).await?;
 
         let mut views = Vec::with_capacity(requests.len());
         for req in requests {
@@ -298,11 +294,10 @@ impl Api {
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
-        let Some(request) = TicketRequest::Entity::find_by_id(id.0)
-            .filter(TicketRequest::Column::UserId.eq(user_model.id))
-            .one(db)
-            .await?
-        else {
+        let Some(request) = load_ticket_request(db, id.0).await? else {
+            return Ok(GetTicketRequestResponse::NotFound);
+        };
+        if request.user_id != user_model.id {
             return Ok(GetTicketRequestResponse::NotFound);
         };
 

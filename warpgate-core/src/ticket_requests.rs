@@ -869,14 +869,197 @@ pub async fn list_ticket_requests(
     db: &sea_orm::DatabaseConnection,
     status_filter: Option<TicketRequestStatus>,
 ) -> Result<Vec<TicketRequest::Model>, WarpgateError> {
-    let db_conn = db;
-    let mut query = TicketRequest::Entity::find().order_by_desc(TicketRequest::Column::Created);
+    load_ticket_requests(db, status_filter, None).await
+}
 
-    if let Some(status) = status_filter {
-        query = query.filter(TicketRequest::Column::Status.eq(status));
+/// The signed-in user's requests. One unreadable timestamp must not fail the list.
+pub async fn list_user_ticket_requests(
+    db: &sea_orm::DatabaseConnection,
+    user_id: UserId,
+) -> Result<Vec<TicketRequest::Model>, WarpgateError> {
+    load_ticket_requests(db, None, Some(user_id)).await
+}
+
+/// One request, with an unreadable optional timestamp omitted from the value.
+pub async fn load_ticket_request(
+    db: &sea_orm::DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<TicketRequest::Model>, WarpgateError> {
+    Ok(load_ticket_requests(db, None, None)
+        .await?
+        .into_iter()
+        .find(|request| request.id == id))
+}
+
+async fn load_ticket_requests(
+    db: &sea_orm::DatabaseConnection,
+    status_filter: Option<TicketRequestStatus>,
+    user_id: Option<UserId>,
+) -> Result<Vec<TicketRequest::Model>, WarpgateError> {
+    if db.get_database_backend() != sea_orm::DatabaseBackend::Sqlite {
+        let mut query = TicketRequest::Entity::find().order_by_desc(TicketRequest::Column::Created);
+        if let Some(status) = status_filter {
+            query = query.filter(TicketRequest::Column::Status.eq(status));
+        }
+        if let Some(user_id) = user_id {
+            query = query.filter(TicketRequest::Column::UserId.eq(user_id));
+        }
+        return Ok(query.all(db).await?);
     }
 
-    Ok(query.all(db_conn).await?)
+    // SQLite stores the times as text. One value sqlx cannot parse makes
+    // `Entity::find().all()` fail the whole list. Read the text ourselves,
+    // omit the bad field, and leave the stored value alone so expiry still
+    // treats it as already past.
+    let mut sql = String::from(
+        "SELECT id, user_id, target_id, requested_duration_seconds, valid_from, valid_until, \
+         timezone, schedule, description, status, resolved_by_user_id, ticket_id, created, \
+         resolved_at, deny_reason FROM ticket_requests WHERE 1=1",
+    );
+    if let Some(status) = status_filter {
+        sql.push_str(" AND status = '");
+        sql.push_str(status_text(status));
+        sql.push('\'');
+    }
+    let rows = if let Some(user_id) = user_id {
+        sql.push_str(" AND user_id = ? ORDER BY created DESC");
+        db.query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            sql,
+            [user_id.0.into()],
+        ))
+        .await?
+    } else {
+        sql.push_str(" ORDER BY created DESC");
+        db.query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            sql,
+        ))
+        .await?
+    };
+
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(request) = ticket_request_from_sqlite_row(&row) {
+            requests.push(request);
+        }
+    }
+    Ok(requests)
+}
+
+fn status_text(status: TicketRequestStatus) -> &'static str {
+    match status {
+        TicketRequestStatus::Pending => "pending",
+        TicketRequestStatus::Approved => "approved",
+        TicketRequestStatus::Denied => "denied",
+        TicketRequestStatus::Revoked => "revoked",
+        TicketRequestStatus::Expired => "expired",
+    }
+}
+
+fn ticket_request_from_sqlite_row(row: &sea_orm::QueryResult) -> Option<TicketRequest::Model> {
+    let id: Uuid = row.try_get("", "id").ok()?;
+    let created = match sqlite_instant(row, "created", id) {
+        Some(created) => created,
+        None => {
+            error!(
+                request_id = %id,
+                "ticket request created time is missing or unreadable; leaving it out of the list"
+            );
+            return None;
+        }
+    };
+    let status = row
+        .try_get::<String>("", "status")
+        .ok()
+        .and_then(|text| status_from_text(&text))?;
+    Some(TicketRequest::Model {
+        id,
+        user_id: UserId(row.try_get("", "user_id").ok()?),
+        target_id: TargetId(row.try_get("", "target_id").ok()?),
+        requested_duration_seconds: row.try_get("", "requested_duration_seconds").ok()?,
+        valid_from: sqlite_instant(row, "valid_from", id),
+        valid_until: sqlite_instant(row, "valid_until", id),
+        timezone: row.try_get("", "timezone").ok()?,
+        schedule: sqlite_schedule(row, id),
+        description: row.try_get("", "description").ok()?,
+        status,
+        resolved_by_user_id: row
+            .try_get::<Option<Uuid>>("", "resolved_by_user_id")
+            .ok()?
+            .map(UserId),
+        ticket_id: row.try_get("", "ticket_id").ok()?,
+        created,
+        resolved_at: sqlite_instant(row, "resolved_at", id),
+        deny_reason: row.try_get("", "deny_reason").ok()?,
+    })
+}
+
+fn status_from_text(text: &str) -> Option<TicketRequestStatus> {
+    Some(match text {
+        "pending" => TicketRequestStatus::Pending,
+        "approved" => TicketRequestStatus::Approved,
+        "denied" => TicketRequestStatus::Denied,
+        "revoked" => TicketRequestStatus::Revoked,
+        "expired" => TicketRequestStatus::Expired,
+        _ => return None,
+    })
+}
+
+/// `None` for SQL NULL and for text that is not a timestamp. The second case is logged.
+fn sqlite_instant(row: &sea_orm::QueryResult, column: &str, id: Uuid) -> Option<OffsetDateTime> {
+    let text: Option<String> = match row.try_get("", column) {
+        Ok(text) => text,
+        Err(_) => match row.try_get::<Option<i64>>("", column) {
+            Ok(Some(epoch)) => {
+                return OffsetDateTime::from_unix_timestamp(epoch).ok();
+            }
+            _ => {
+                warn!(
+                    request_id = %id,
+                    column,
+                    "ticket request timestamp could not be read; omitting it from the response"
+                );
+                return None;
+            }
+        },
+    };
+    let Some(text) = text else {
+        return None;
+    };
+    if let Ok(instant) =
+        OffsetDateTime::parse(&text, &time::format_description::well_known::Rfc3339)
+    {
+        return Some(instant);
+    }
+    if let Ok(epoch) = text.parse::<i64>()
+        && let Ok(instant) = OffsetDateTime::from_unix_timestamp(epoch)
+    {
+        return Some(instant);
+    }
+    warn!(
+        request_id = %id,
+        column,
+        value = %text,
+        "ticket request timestamp is unreadable; omitting it from the response"
+    );
+    None
+}
+
+fn sqlite_schedule(row: &sea_orm::QueryResult, id: Uuid) -> Option<WeeklySchedule> {
+    let text: Option<String> = row.try_get("", "schedule").ok()?;
+    let text = text?;
+    match serde_json::from_str(&text) {
+        Ok(schedule) => Some(schedule),
+        Err(error) => {
+            warn!(
+                request_id = %id,
+                %error,
+                "ticket request schedule is unreadable; omitting it from the response"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -2556,6 +2739,112 @@ mod tests {
                 .is_empty(),
             "SQL must agree with Model::expired"
         );
+    }
+
+    /// GET of the list used to 500 when one `valid_until` was not a timestamp.
+    /// The row is still returned, the bad field is omitted, and the sweep
+    /// still expires it. The stored text is not rewritten.
+    #[tokio::test]
+    async fn unreadable_valid_until_is_omitted_from_the_list_and_still_expires() {
+        let (db, config, user_id, _) = fixture().await;
+        let now = OffsetDateTime::now_utc();
+        let good = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(now - Duration::hours(1)),
+                valid_until: Some(now + Duration::hours(2)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "readable".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, good.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let bad = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(now - Duration::hours(1)),
+                valid_until: Some(now + Duration::hours(2)),
+                timezone: Some("UTC".into()),
+                schedule: None,
+                description: "garbage".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, bad.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute_unprepared(
+            "UPDATE ticket_requests SET valid_until = 'not-a-timestamp' WHERE description = 'garbage'",
+        )
+        .await
+        .unwrap();
+
+        let listed = list_ticket_requests(&db, None).await.unwrap();
+        let listed_bad = listed.iter().find(|row| row.id == bad.request.id).unwrap();
+        assert!(listed_bad.valid_until.is_none());
+        assert_eq!(listed_bad.status, TicketRequestStatus::Approved);
+        let listed_good = listed.iter().find(|row| row.id == good.request.id).unwrap();
+        assert!(listed_good.valid_until.is_some());
+
+        let mine = list_user_ticket_requests(&db, user_id).await.unwrap();
+        assert!(
+            mine.iter()
+                .any(|row| row.id == bad.request.id && row.valid_until.is_none())
+        );
+        let one = load_ticket_request(&db, bad.request.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(one.valid_until.is_none());
+
+        let stored: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT valid_until FROM ticket_requests WHERE description = 'garbage'".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(stored, "not-a-timestamp");
+
+        assert!(expire_lapsed_ticket_requests(&db).await.unwrap() >= 1);
+        let status: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT status FROM ticket_requests WHERE description = 'garbage'".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(status, "expired");
+        let good_status = TicketRequest::Entity::find_by_id(good.request.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(good_status, TicketRequestStatus::Approved);
     }
 
     async fn stamp_ticket(db: &sea_orm::DatabaseConnection, id: Uuid, text: &str) {

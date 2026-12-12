@@ -14,16 +14,14 @@ Unreadable text is not a missing expiry. SQL NULL stays open (a token or role wi
 
 ## Binary this plan was written against
 
-The binary is the implementation commit named here. The documentation commit that records this hash does not change the binary.
+The hash Tess signs off is the one in `docs/neil/BUILD-RECIPE.md` after the two checkouts match. Do not install the earlier build `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`. That file was not reproducible.
 
 - Branch: `base-v0.32.0`
-- Implementation commit: `272d6455ede780d8f5ddd7d380967f7ff7829fa2`
-- `warpgate version`: `v0.32.0-11-g272d6455`
+- Build script: `docs/neil/reproducible-build.sh`
 - Features: `mysql,postgres,rdp-openssl-tls` added to the default `sqlite` feature
-- sha256: `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`
-- size: `163958744` bytes
-- Recipe: `/opt/cursor/artifacts/BUILD-RECIPE.md`
-- Binary copy: `/opt/cursor/artifacts/warpgate.gz` (gzip -9; `gunzip -c warpgate.gz > warpgate`). The sha256 above is the uncompressed file. The gzip is sha256 `8ee8a6da631e7254f8e9ebb3d37ff69b4b6b760243581591072b855ce5ad6bf1`, 51613638 bytes.
+- Profile: `lto = "thin"`, `strip = "debuginfo"`, `trim-paths = "object"`, `codegen-units = 1` for this build
+- Recipe: `/opt/cursor/artifacts/BUILD-RECIPE.md` and `docs/neil/BUILD-RECIPE.md`
+- Parts: `/opt/cursor/artifacts/warpgate.gz.part-*` and `/opt/cursor/artifacts/SHA256SUMS`
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". The command is `warpgate version`.
 
@@ -63,7 +61,7 @@ Left as ordinary `<` / `>`. Both sides are timestamps this process wrote in UTC,
 - `warpgate-core/src/login_protection/service.rs` and `cache.rs` — `ip_blocks.expires_at`, `user_lockouts.expires_at`, `failed_login_attempts.timestamp`.
 - `warpgate-db-entities/src/KubernetesSession.rs` — `kubernetes_sessions.created`.
 - `warpgate-db-entities/src/SessionApprovalRequest.rs` — `session_approval_requests.started`.
-- `warpgate-admin/src/api/logs.rs` — `log_entries.timestamp` against the admin query's before/after bounds.
+- `warpgate-admin/src/api/logs.rs` — `log_entries.timestamp` against `before` and `after` from the admin's request body. Those bounds are chosen by the client and only filter which log rows are shown. The bound is parsed into an instant and written back out as UTC, so it does not compare the client's offset text to the column.
 
 No other raw SQL compares a timestamp column to `now`.
 
@@ -85,7 +83,9 @@ Nova posts `/@warpgate/api/ticket-requests` and reads ticket requests and `/api/
 - The cookie-only change is `POST /auth/state/:id/approve`, which approves an in-progress native SSH or Kubernetes login (`WebSessionUser`: cookie or cluster, not an API token). It is not ticket approval. Neil approving a waiting SSH login in the browser is unchanged. An API token cannot approve that login.
 - `http.user_api_token_allowed_endpoints` already existed on v0.31.1. Unset or null means every endpoint. If the live config sets a list, Nova's `POST` and `GET` paths have to be on it. This update does not add a list.
 - `GitopsManage`, `SshKeysCreate`, `SshKeysEdit`, and `SshKeysDelete` are copied from `config_edit` onto existing admin roles. A role without `config_edit` does not gain them. New roles start without them. No manual grant is required for a role that already has `config_edit`.
-- Post-quantum policy columns default to empty. Clients are not forced onto a post-quantum key exchange. A classical client still connects. Nova's russh, which can offer ML-KEM, still connects. No `config.yaml` change is required for current behaviour.
+- Post-quantum policy, as stored by the migrations: `post_quantum_only_clients` and `post_quantum_only_targets` default to `[]`. `post_quantum_only_services` defaults to `["Analytics"]` only. Client and target connections are not forced onto a post-quantum key exchange. A classical client still connects. Nova's russh, which can offer ML-KEM, still connects. The analytics usage report, when it is enabled, is the service that requires a post-quantum key exchange. No `config.yaml` change is required for current behaviour.
+- API responses now send timestamps as UTC `Z`. Nova and any other API client must compare instants, not the timestamp strings. A string compare of an old `-05:00` value against a new `Z` value is the bug this build fixes.
+- Upstream v0.32.0 includes GHSA-crrq-jm9w-rv67 (High: SSH pre-authentication file-handle exhaustion) and GHSA-rjg6-g84c-6286 (Moderate: VNC memory use). The pre-auth fix caps unauthenticated connections at 256 overall and 32 per source IP (`lp_preauth_max_connections_per_source`, migration `m00107`). The source IP is the TCP peer unless `ssh.proxy_protocol` is true. That flag defaults to false, and HTTP `trust_x_forwarded_headers` does not apply to SSH. If SSH is not behind HAProxy, each client has their own 32 slots. If SSH is forwarded by HAProxy without PROXY protocol, every SSH client looks like the proxy address and they share those 32 unauthenticated slots. Confirm `ssh.proxy_protocol` in the live config before the swap. Do not turn it on unless the proxy actually sends a PROXY header.
 - `ssh_post_quantum_host_key_enabled` is turned off by the migration when the `users` table is not empty, so clients that pinned the current host keys are not offered the ML-DSA hybrid key. The key material can still be generated into the parameters row. The offer stays off until an admin turns it on. Do not turn it on as part of this swap.
 - Restarting drops live sessions, including SSH sessions that are up. Pick a quiet time. This is a restart, not a reboot. The LUKS disk stays unlocked. If the VM reboots for another reason, unlock it from the Proxmox console as on every boot.
 
@@ -133,22 +133,68 @@ sha256sum <binary>
 
 Write down the version string and the full sha256. That is the file you put back if you roll back.
 
-## 3. Swap the binary
+## 2b. Read-only check of the backup
+
+On the backup copy, not on the live file. `sqlite3` opens it read-only.
+
+```sh
+sudo sqlite3 "file:/root/warpgate-backup-2026-12-12/db.sqlite3?mode=ro" <<'SQL'
+PRAGMA integrity_check;
+SELECT 'unparseable', COUNT(*) FROM (
+  SELECT valid_from AS t FROM ticket_requests
+  UNION ALL SELECT valid_until FROM ticket_requests
+  UNION ALL SELECT expiry FROM tickets
+  UNION ALL SELECT expiry FROM api_tokens
+  UNION ALL SELECT expires_at FROM user_roles
+) WHERE t IS NOT NULL AND unixepoch(t) IS NULL;
+SELECT 'non_z_ticket_requests_valid_from', COUNT(*) FROM ticket_requests
+  WHERE valid_from IS NOT NULL AND valid_from NOT LIKE '%Z';
+SELECT 'non_z_ticket_requests_valid_until', COUNT(*) FROM ticket_requests
+  WHERE valid_until IS NOT NULL AND valid_until NOT LIKE '%Z';
+SELECT 'non_z_tickets_expiry', COUNT(*) FROM tickets
+  WHERE expiry IS NOT NULL AND expiry NOT LIKE '%Z';
+SELECT 'non_z_api_tokens_expiry', COUNT(*) FROM api_tokens
+  WHERE expiry IS NOT NULL AND expiry NOT LIKE '%Z';
+SELECT 'non_z_user_roles_expires_at', COUNT(*) FROM user_roles
+  WHERE expires_at IS NOT NULL AND expires_at NOT LIKE '%Z';
+SQL
+```
+
+`integrity_check` must print `ok`. The unparseable count should be 0. The live neil2 binary is fail-open for a `+05:30` expiry, so write down every non-Z count. A non-zero count is a row this bug still applies to until the new binary is running. Do not update those rows by hand.
+
+## 3. Get the binary onto the bastion and swap it
 
 Do this when nobody is in a session. The restart closes live sessions.
+
+The parts are on the shared box under `/workspace/`. From a machine that can read that path and reach the bastion:
+
+```sh
+scp /workspace/warpgate.gz.part-* /workspace/SHA256SUMS <user>@192.168.86.37:/tmp/warpgate-new/
+```
+
+On the bastion, reassemble, then check the gzip and the binary against the sums Tess signed off. Stop if either hash differs.
+
+```sh
+cd /tmp/warpgate-new
+cat warpgate.gz.part-* > warpgate.gz
+gunzip -k warpgate.gz
+sha256sum -c SHA256SUMS
+# every part, warpgate.gz, and warpgate must match. Stop if any line fails.
+```
 
 No reboot. The disk stays unlocked. The first start applies the migrations. They are not reversed by putting the old binary back.
 
 ```sh
 # service is still stopped from the backup step
-sudo install -m 0755 <new-binary> <binary>
+sudo install -m 0755 /tmp/warpgate-new/warpgate <binary>
 sha256sum <binary>
+# must equal the warpgate line Tess signed off, printed above
 sudo systemctl start <unit>
 sudo systemctl status <unit> --no-pager
 sudo journalctl -u <unit> -n 80 --no-pager
 ```
 
-The new log line `Warpgate` includes the version. It must be `v0.32.0-11-g272d6455`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
+The new log line `Warpgate` includes the version. It must be `VERSION_PLACEHOLDER`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
 
 Watch the log for a migration error. A clean start has applied `m00106_gitops_and_ssh_key_permissions` through `m00111_post_quantum_services`. `m00106_ticket_access_windows` is already recorded on neil2 and is skipped.
 
@@ -189,7 +235,7 @@ Putting only the old binary back, and leaving the migrated database, does not st
 
 A rollback to `v0.31.1-neil2` also brings the text comparison back. Rows this build wrote are `Z`, and `Z` against `Z` does not expire early. Rows already stored as `-05:00` expire early again under that binary, including the positive-offset fail-open. That is why the database backup has to go back with the binary: the new database's `Z` rows are not readable by the old binary anyway, and the old database's `-05:00` rows are the ones the bug applies to.
 
-A Proxmox snapshot rollback discards everything written since the snapshot, including new tickets and session history. Use it if the VM itself is unhealthy. Prefer the file restore above when the VM is fine.
+Restoring the database backup throws away every ticket, session, approval, and other row written after the upgrade. The `-wal` and `-shm` files next to the live database are removed before the backup file is copied back, so a leftover WAL cannot replay those newer writes on top of the old file. A Proxmox snapshot rollback discards the same window of writes, plus anything else the VM did after the snapshot. Use the snapshot if the VM itself is unhealthy. Prefer the file restore above when the VM is fine.
 
 ## 7. Tess, then Neil
 

@@ -1,62 +1,74 @@
 # Build recipe for the v0.32.0 bastion binary
 
-`/opt/cursor/artifacts/warpgate.gz` is gzip -9 of the release binary. It was built from a clean tree. A later documentation commit records this hash and does not change the binary. After `gunzip`, `warpgate version` is `v0.32.0-11-g272d6455`.
+Two checkouts of the same commit, in different directories, must produce the same sha256. The script is `docs/neil/reproducible-build.sh`. The hash below is filled in after those two builds match. The earlier file `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea` (163958744 bytes) does not match an independent rebuild and is not the binary to install.
 
 ## Result
 
-- Path: `/opt/cursor/artifacts/warpgate.gz` (gzip -9 of the binary; the artifact store rejects a single file around 120MB, and this binary is 163958744 bytes). `gunzip -c warpgate.gz > warpgate` restores it. The sha256 below is of the uncompressed file. The gzip itself is sha256 `8ee8a6da631e7254f8e9ebb3d37ff69b4b6b760243581591072b855ce5ad6bf1`, 51613638 bytes.
-- Commit: `272d6455ede780d8f5ddd7d380967f7ff7829fa2` on branch `base-v0.32.0`
-- `warpgate version`: `v0.32.0-11-g272d6455`
-- sha256: `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`
-- size: 163958744 bytes
-- Linked SQLite: 3.54.1 (`SELECT sqlite_version()` in the library tests; `libsqlite3-sys` 0.40.0 bundles the same `SQLITE_VERSION`). `unixepoch` requires 3.38 or newer. It truncates to whole seconds.
+- Commit: recorded with the matching hashes, once the two builds agree
+- `warpgate version`: recorded with the matching hashes
+- sha256: recorded with the matching hashes
+- Linked SQLite: 3.54.1 (`libsqlite3-sys` 0.40.0). `unixepoch` needs 3.38 or newer and truncates to whole seconds.
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". Use `warpgate version`.
 
-## Toolchain
+## Why the previous builds differed
 
-`rust-toolchain.toml` pins the channel. The compiler that produced this binary:
+`trim-paths = "object"` does not cover every absolute path. Rustc still embeds the checkout, the cargo registry, and the toolchain unless `--remap-path-prefix` is set. C libraries (`aws-lc`, SQLite, `ring`) embed the compiler's working directory unless `-ffile-prefix-map` is set. The OpenAPI client was compiled with `npm i typescript@5`, which does not pin the compiler, and the generator jar was not checked. Those are why one machine produced `e2a5a035…` (163958744 bytes) and another `71a7fd19…` (164411544 bytes) from the same commit and the same `warpgate version` string.
+
+## Pinned tools
+
+- Node `v22.24.0`, npm `10.9.9`, from `npm ci` against `warpgate-web/package-lock.json`
+- Java: OpenJDK `21.0.13.0.3` (Ubuntu package `21.0.13.0.3+1-1-24.04.1-Ubuntu`). `java -version` must start with `openjdk version "21.0.13.0.3"`
+- openapi-generator `7.7.0`, from `warpgate-web/openapitools.json`. Jar sha256 `3a757276c31d249a4f06a14651b1ff1f1a5cf46e110a70adcc4a6a2834f85561` at `warpgate-web/node_modules/@openapitools/openapi-generator-cli/versions/7.7.0.jar`
+- TypeScript `5.9.3` from the lockfile. The client scripts call that `tsc`. They do not run `npm i typescript@5`
+- rustc `1.102.0-nightly (5b7b37aef 2026-11-08)`, channel `nightly-2026-11-09` from `rust-toolchain.toml`
+
+## Rust and C flags
+
+`SOURCE_DATE_EPOCH=1797082550`
+
+`CARGO_INCREMENTAL=0`
+
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`
+
+`TZ=UTC`
+
+Profile in `Cargo.toml`, unchanged: `lto = "thin"`, `strip = "debuginfo"`, `trim-paths = "object"`.
+
+`RUSTFLAGS` replaces `.cargo/config.toml`, so the script repeats those flags and adds the remaps. `$ROOT` is the checkout, `$CARGO_HOME` defaults to `$HOME/.cargo`, `$SYSROOT` is `rustc --print sysroot`:
 
 ```
-rustc 1.102.0-nightly (5b7b37aef 2026-11-08)
+--cfg tokio_unstable -Zthreads=8
+--remap-path-prefix=$ROOT=/src
+--remap-path-prefix=$CARGO_HOME=/cargo
+--remap-path-prefix=$SYSROOT=/toolchain
+--remap-path-prefix=$HOME=/home
 ```
 
-Channel: `nightly-2026-11-09`.
-
-## Features
-
-Default feature `sqlite`, plus the live set:
+`CFLAGS` and `CXXFLAGS`:
 
 ```
-mysql,postgres,rdp-openssl-tls
+-ffile-prefix-map=$ROOT=/src
+-ffile-prefix-map=$CARGO_HOME=/cargo
+-ffile-prefix-map=$SYSROOT=/toolchain
+-ffile-prefix-map=$HOME=/home
+-frandom-seed=warpgate
 ```
 
-`--features` adds to the defaults, so SQLite stays on. Do not pass `--no-default-features`.
+## Features and command
 
-## Commands
+Default feature `sqlite`, plus `mysql,postgres,rdp-openssl-tls`. Do not pass `--no-default-features`.
 
-From the repository root, on commit `272d6455ede780d8f5ddd7d380967f7ff7829fa2`, with a clean work tree.
-
-The UI is compiled into the binary from `warpgate-web/dist`, which is not in git. Regenerate the clients from the committed OpenAPI schemas, then build the UI, then the binary:
+From a clean checkout of the recorded commit:
 
 ```sh
-cd warpgate-web
-npm run openapi:client:admin
-npm run openapi:client:gateway
-npx vite build
-cd ..
+docs/neil/reproducible-build.sh
+```
 
-export SOURCE_DATE_EPOCH=1797082550
+That runs `npm ci`, checks the jar, generates both API clients from the committed OpenAPI schemas, runs `npx vite build`, then:
+
+```sh
 cargo build --release --locked -p warpgate --features mysql,postgres,rdp-openssl-tls
 ```
 
-`SOURCE_DATE_EPOCH=1797082550` is the commit timestamp of `272d6455ede780d8f5ddd7d380967f7ff7829fa2` (`git log -1 --format=%ct`).
-
-Check the result:
-
-```sh
-./target/release/warpgate version
-sha256sum target/release/warpgate
-```
-
-The UI step uses the npm lockfile and the OpenAPI generator already downloaded for this tree. A different generator or a dirty `dist` will not reproduce the hash. The Rust step is `--locked` against `Cargo.lock` at that commit.
+The UI is embedded from `warpgate-web/dist`, which is not in git. Regenerating it inside the script is part of the hash.

@@ -433,6 +433,17 @@ impl ValidatedTicket {
     }
 }
 
+/// Server log only. The client message stays the single existing sentence.
+fn window_log_reason(access: &warpgate_common::TicketAccess, now: OffsetDateTime) -> &'static str {
+    if access.valid_from.is_some_and(|from| now < from) {
+        "window not open yet"
+    } else if access.expiry.is_some_and(|expiry| expiry < now) {
+        "window closed"
+    } else {
+        "outside the weekly schedule"
+    }
+}
+
 pub async fn validate_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
@@ -461,7 +472,13 @@ pub async fn validate_ticket(
         if let Some(denial) = ticket.access().denial(now) {
             let message = denial.client_message();
             if message.is_some() {
-                warn!(ticket_id = %ticket.id, "Ticket is outside its access window");
+                // The client still gets the single existing sentence. The log
+                // says which side of the window failed.
+                warn!(
+                    ticket_id = %ticket.id,
+                    reason = window_log_reason(&ticket.access(), now),
+                    "Ticket is outside its access window"
+                );
             } else {
                 warn!("Ticket has expired: {}", &ticket.id);
             }
@@ -537,6 +554,23 @@ mod tests {
     use warpgate_common::{TargetHTTPOptions, TargetSSHOptions, Tls, UserSessionId};
 
     use super::*;
+
+    #[test]
+    fn the_server_log_names_which_side_of_the_window_failed() {
+        let now = OffsetDateTime::now_utc();
+        let not_open = warpgate_common::TicketAccess {
+            valid_from: Some(now + time::Duration::hours(1)),
+            expiry: Some(now + time::Duration::hours(2)),
+            schedule: None,
+        };
+        assert_eq!(window_log_reason(&not_open, now), "window not open yet");
+        let closed = warpgate_common::TicketAccess {
+            valid_from: Some(now - time::Duration::hours(2)),
+            expiry: Some(now - time::Duration::hours(1)),
+            schedule: None,
+        };
+        assert_eq!(window_log_reason(&closed, now), "window closed");
+    }
 
     fn http_target() -> Target {
         Target {
