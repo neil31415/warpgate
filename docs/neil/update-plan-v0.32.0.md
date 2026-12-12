@@ -170,20 +170,29 @@ SQL
 
 Do this when nobody is in a session. The restart closes live sessions.
 
-The parts are on the shared box under `/workspace/`. From a machine that can read that path and reach the bastion:
+The files are on the shared box in `/workspace/dex/warpgate-v0.32.0/3edc1a78/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, `warpgate.gz`, `warpgate`, `SHA256SUMS`, and `BUILD-RECIPE.md`. From a machine that can read that directory and reach the bastion:
 
 ```sh
-scp /workspace/warpgate.gz.part-* /workspace/SHA256SUMS <user>@192.168.86.37:/tmp/warpgate-new/
+SRC=/workspace/dex/warpgate-v0.32.0/3edc1a78
+ssh <user>@192.168.86.37 'mkdir -p /tmp/warpgate-new'
+scp \
+  "$SRC/warpgate.gz.part-aa" \
+  "$SRC/warpgate.gz.part-ab" \
+  "$SRC/warpgate.gz.part-ac" \
+  "$SRC/warpgate.gz.part-ad" \
+  "$SRC/warpgate.gz.part-ae" \
+  "$SRC/warpgate.gz" \
+  "$SRC/warpgate" \
+  "$SRC/SHA256SUMS" \
+  "$SRC/BUILD-RECIPE.md" \
+  <user>@192.168.86.37:/tmp/warpgate-new/
 ```
 
-On the bastion, reassemble, then check the gzip and the binary against the sums Tess signed off. Stop if either hash differs.
+On the bastion, check every file against the sums before installing. Stop if any line fails. The `warpgate` line must be `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`.
 
 ```sh
 cd /tmp/warpgate-new
-cat warpgate.gz.part-* > warpgate.gz
-gunzip -k warpgate.gz
 sha256sum -c SHA256SUMS
-# every part, warpgate.gz, and warpgate must match. Stop if any line fails.
 ```
 
 No reboot. The disk stays unlocked. The first start applies the migrations. They are not reversed by putting the old binary back.

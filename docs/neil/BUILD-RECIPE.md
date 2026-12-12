@@ -22,6 +22,9 @@ Two checkouts, `/tmp/wg-repro-a` and `/tmp/wg-repro-b`, each bind-mounted at `/b
 
 ## Pinned tools
 
+- `cc --version` first line: `Ubuntu clang version 18.1.3 (1ubuntu1)` (package clang-18 `1:18.1.3-1ubuntu1`). That is the compiler the release binary was built with.
+- `gcc-14 --version` first line: `gcc-14 (Ubuntu 14.2.0-4ubuntu2~24.04.1) 14.2.0`
+- `HOME=/home/ubuntu`, `CARGO_HOME=/usr/local/cargo`, `RUSTUP_HOME=/usr/local/rustup`. The script sets these. Do not pass the caller's home instead.
 - Node `v22.24.0`, npm `10.9.9`, from `npm ci` against `warpgate-web/package-lock.json`
 - Java: OpenJDK `21.0.13.0.3` (Ubuntu package `21.0.13.0.3+1-1-24.04.1-Ubuntu`). `java -version` must start with `openjdk version "21.0.13.0.3"`
 - openapi-generator `7.7.0`, from `warpgate-web/openapitools.json`. Jar sha256 `3a757276c31d249a4f06a14651b1ff1f1a5cf46e110a70adcc4a6a2834f85561` at `warpgate-web/node_modules/@openapitools/openapi-generator-cli/versions/7.7.0.jar`
@@ -45,13 +48,14 @@ The checkout has to be built at the path `/build/warpgate`. OpenSSL stores its m
 ```sh
 sudo mkdir -p /build/warpgate
 sudo mount --bind /path/to/checkout /build/warpgate
-sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME \
-  env HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+sudo --preserve-env=PATH \
   bash -c 'cd /build/warpgate && exec ./docs/neil/reproducible-build.sh'
 sudo umount /build/warpgate
 ```
 
-`RUSTFLAGS` replaces `.cargo/config.toml`, so the script repeats the tokio cfg and uses one rustc thread. `-Zthreads=8` from the repo config is not bit-stable. `$ROOT` is `/build/warpgate`, `$CARGO_HOME` defaults to `$HOME/.cargo`, `$SYSROOT` is `rustc --print sysroot`:
+The script sets `HOME`, `CARGO_HOME`, and `RUSTUP_HOME` itself. `$ROOT` is `/build/warpgate`. `$SYSROOT` is `rustc --print sysroot`.
+
+`RUSTFLAGS` replaces `.cargo/config.toml`, so the script repeats the tokio cfg and uses one rustc thread. `-Zthreads=8` from the repo config is not bit-stable. The remap list is in this order, and that order is part of the hash:
 
 ```
 --cfg tokio_unstable -Zthreads=1
@@ -70,6 +74,8 @@ sudo umount /build/warpgate
 -ffile-prefix-map=$HOME=/home
 -frandom-seed=warpgate
 ```
+
+`HOME` is the last remap. Clang applies these maps so the last matching prefix wins. A cargo registry under `$HOME/.cargo` is therefore rewritten to `/home/.cargo`, not to `/cargo`, even though the `CARGO_HOME` map is earlier and more specific. This build avoids that by setting `CARGO_HOME=/usr/local/cargo`, which is not under `HOME`. Do not reorder the maps and do not point `CARGO_HOME` at `$HOME/.cargo`. Either change produces a different binary. Putting the longer prefix last is a follow-up for a later release, not for this hash.
 
 ## Features and command
 
