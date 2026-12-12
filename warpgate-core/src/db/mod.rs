@@ -5,8 +5,8 @@ use anyhow::Result;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, DbErr, EntityOrSelect, EntityTrait,
-    QueryFilter, QuerySelect, SqlErr,
+    ColumnTrait, ConnectOptions, Database, DatabaseBackend, DatabaseConnection, DbErr,
+    EntityOrSelect, EntityTrait, QueryFilter, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
 use tracing::error;
@@ -20,6 +20,55 @@ use crate::recordings::SessionRecordings;
 
 pub fn is_unique_violation(err: &DbErr) -> bool {
     matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
+}
+
+/// `column` is strictly before `instant`.
+///
+/// SQLite stores `time::OffsetDateTime` as RFC 3339 text. UTC is `...Z` and a
+/// US Eastern value is `...-05:00`. A bare `<` compares those strings, so
+/// `2026-12-12T10:00:00-05:00` is already less than `2026-12-12T10:00:00Z`.
+/// That is the wall clock read as UTC, five hours before the instant. The live
+/// sweep logged `Expired 2 unactivated ticket requests` at 10:00:05 UTC for a
+/// window whose true end was 15:00 UTC.
+///
+/// `unixepoch` applies the offset. Postgres and MySQL compare real timestamps,
+/// so they keep the ordinary operator. A NULL column stays NULL and does not match.
+pub(crate) fn instant_before(
+    backend: DatabaseBackend,
+    column: Expr,
+    instant: OffsetDateTime,
+) -> Expr {
+    instant_ord(backend, column, instant, true)
+}
+
+/// `column` is strictly after `instant`. Same SQLite text-order rule as
+/// [`instant_before`].
+pub(crate) fn instant_after(
+    backend: DatabaseBackend,
+    column: Expr,
+    instant: OffsetDateTime,
+) -> Expr {
+    instant_ord(backend, column, instant, false)
+}
+
+fn instant_ord(
+    backend: DatabaseBackend,
+    column: Expr,
+    instant: OffsetDateTime,
+    before: bool,
+) -> Expr {
+    match backend {
+        DatabaseBackend::Sqlite => {
+            let sql = if before {
+                "unixepoch(?) < unixepoch(?)"
+            } else {
+                "unixepoch(?) > unixepoch(?)"
+            };
+            Expr::cust_with_exprs(sql, [column, Expr::value(instant)])
+        }
+        _ if before => column.lt(instant),
+        _ => column.gt(instant),
+    }
 }
 
 /// Open a connection to the configured database without running migrations.
@@ -190,7 +239,11 @@ pub async fn cleanup_db(
             .filter(
                 Expr::col(Ticket::Column::Expiry)
                     .is_null()
-                    .or(Expr::col(Ticket::Column::Expiry).gt(OffsetDateTime::now_utc())),
+                    .or(instant_after(
+                        db.get_database_backend(),
+                        Expr::col(Ticket::Column::Expiry),
+                        OffsetDateTime::now_utc(),
+                    )),
             )
             .all(db)
             .await?
