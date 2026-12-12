@@ -1,6 +1,14 @@
 # Build recipe for the v0.32.0 bastion binary
 
-Two checkouts of the same commit, in different directories, must produce the same sha256. The script is `docs/neil/reproducible-build.sh`. The hash below is filled in after those two builds match. The earlier file `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea` (163958744 bytes) does not match an independent rebuild and is not the binary to install.
+The release binary is built from commit `3edc1a78`, not from the branch head.
+
+```sh
+git checkout 3edc1a7865295399b9da869f32fdd0dff5ad39e1
+```
+
+`warpgate version` is compiled into the file. A later commit on `base-v0.32.0` changes that string, so the hash changes even when the Rust sources do not. Building `b2dc9d52` produced sha256 `e190e641`… and `warpgate version` `v0.32.0-17-gb2dc9d52`. That is not the binary to install.
+
+The script stops when `HEAD` is not `3edc1a7865295399b9da869f32fdd0dff5ad39e1`. Set `WARPGATE_ALLOW_OTHER_COMMIT=1` to build some other commit on purpose. Two checkouts of `3edc1a78`, in different directories, must produce the same sha256. The script is `docs/neil/reproducible-build.sh`. The earlier file `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea` (163958744 bytes) does not match an independent rebuild and is not the binary to install.
 
 ## Result
 
@@ -81,7 +89,7 @@ The script sets `HOME`, `CARGO_HOME`, and `RUSTUP_HOME` itself. `$ROOT` is `/bui
 
 Default feature `sqlite`, plus `mysql,postgres,rdp-openssl-tls`. Do not pass `--no-default-features`.
 
-From a clean checkout of the recorded commit:
+From a clean checkout of `3edc1a7865295399b9da869f32fdd0dff5ad39e1`, not the branch head:
 
 ```sh
 docs/neil/reproducible-build.sh

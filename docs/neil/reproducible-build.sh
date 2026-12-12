@@ -15,6 +15,19 @@ if [[ "$ROOT" != "/build/warpgate" ]]; then
   exit 1
 fi
 
+# The version string is compiled into the binary. Building any other commit,
+# including a later docs commit on this branch, changes the hash.
+# Building b2dc9d52 produced e190e641... and v0.32.0-17-gb2dc9d52.
+EXPECTED_COMMIT=3edc1a7865295399b9da869f32fdd0dff5ad39e1
+HEAD_COMMIT=$(git rev-parse HEAD)
+if [[ "$HEAD_COMMIT" != "$EXPECTED_COMMIT" && "${WARPGATE_ALLOW_OTHER_COMMIT:-}" != 1 ]]; then
+  echo "HEAD is $HEAD_COMMIT." >&2
+  echo "The release binary is built from $EXPECTED_COMMIT." >&2
+  echo "git checkout $EXPECTED_COMMIT" >&2
+  echo "Set WARPGATE_ALLOW_OTHER_COMMIT=1 to build this HEAD anyway." >&2
+  exit 1
+fi
+
 # These three are part of the hash. Do not substitute the caller's home
 # or a default cargo directory. See BUILD-RECIPE.md for the remap-order note.
 export HOME=/home/ubuntu

@@ -173,9 +173,12 @@ Do this when nobody is in a session. The restart closes live sessions.
 The files are on the shared box in `/workspace/dex/warpgate-v0.32.0/3edc1a78/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, `warpgate.gz`, `warpgate`, `SHA256SUMS`, and `BUILD-RECIPE.md`. From a machine that can read that directory and reach the bastion:
 
 ```sh
+# Replace the placeholder with the admin account on 192.168.86.37 before running.
+BASTION='<your-admin-user-on-.37>@192.168.86.37'
 SRC=/workspace/dex/warpgate-v0.32.0/3edc1a78
-ssh <user>@192.168.86.37 'mkdir -p /tmp/warpgate-new'
-scp \
+KEX=(-o KexAlgorithms=mlkem768x25519-sha256)
+ssh "${KEX[@]}" "$BASTION" 'mkdir -p /tmp/warpgate-new'
+scp "${KEX[@]}" \
   "$SRC/warpgate.gz.part-aa" \
   "$SRC/warpgate.gz.part-ab" \
   "$SRC/warpgate.gz.part-ac" \
@@ -185,14 +188,18 @@ scp \
   "$SRC/warpgate" \
   "$SRC/SHA256SUMS" \
   "$SRC/BUILD-RECIPE.md" \
-  <user>@192.168.86.37:/tmp/warpgate-new/
+  "$BASTION:/tmp/warpgate-new/"
 ```
 
-On the bastion, check every file against the sums before installing. Stop if any line fails. The `warpgate` line must be `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`.
+On the bastion, `sha256sum -c` only proves the files match the `SHA256SUMS` that was copied with them. Also compare the `warpgate` line in that file, and the sha256 of the installed file, to the full hash Tess signed off: `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`. Stop if either comparison differs.
 
 ```sh
 cd /tmp/warpgate-new
 sha256sum -c SHA256SUMS
+grep ' warpgate$' SHA256SUMS
+sha256sum warpgate
+# both of the last two commands must show
+# 6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd
 ```
 
 No reboot. The disk stays unlocked. The first start applies the migrations. They are not reversed by putting the old binary back.
@@ -201,7 +208,7 @@ No reboot. The disk stays unlocked. The first start applies the migrations. They
 # service is still stopped from the backup step
 sudo install -m 0755 /tmp/warpgate-new/warpgate <binary>
 sha256sum <binary>
-# must equal the warpgate line Tess signed off, printed above
+# must print 6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd
 sudo systemctl start <unit>
 sudo systemctl status <unit> --no-pager
 sudo journalctl -u <unit> -n 80 --no-pager
