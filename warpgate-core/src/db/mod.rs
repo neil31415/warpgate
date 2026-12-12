@@ -5,8 +5,8 @@ use anyhow::Result;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, DbErr, EntityOrSelect, EntityTrait,
-    QueryFilter, QuerySelect, SqlErr,
+    ColumnTrait, ConnectOptions, Database, DatabaseConnection, DbErr,
+    EntityOrSelect, EntityTrait, QueryFilter, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
 use tracing::error;
@@ -21,6 +21,8 @@ use crate::recordings::SessionRecordings;
 pub fn is_unique_violation(err: &DbErr) -> bool {
     matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
 }
+
+pub(crate) use warpgate_db_entities::instant::{instant_after, instant_before};
 
 /// Open a connection to the configured database without running migrations.
 pub async fn connect_to_db(
@@ -40,6 +42,7 @@ pub async fn connect_to_db(
         }
 
         let connection = connect_to_sqlite(&abs_path).await?;
+        warpgate_db_entities::instant::remember_backend(connection.get_database_backend());
 
         if params.should_secure_files() {
             secure_file(&abs_path)?;
@@ -57,6 +60,7 @@ pub async fn connect_to_db(
         .sqlx_logging(true);
 
     let connection = Database::connect(opt).await?;
+    warpgate_db_entities::instant::remember_backend(connection.get_database_backend());
 
     Ok(connection)
 }
@@ -190,7 +194,11 @@ pub async fn cleanup_db(
             .filter(
                 Expr::col(Ticket::Column::Expiry)
                     .is_null()
-                    .or(Expr::col(Ticket::Column::Expiry).gt(OffsetDateTime::now_utc())),
+                    .or(instant_after(
+                        db.get_database_backend(),
+                        Expr::col(Ticket::Column::Expiry),
+                        OffsetDateTime::now_utc(),
+                    )),
             )
             .all(db)
             .await?

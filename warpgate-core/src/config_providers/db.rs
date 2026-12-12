@@ -1141,7 +1141,11 @@ impl ConfigProvider for DatabaseConfigProvider {
             .filter(
                 entities::ApiToken::Column::SecretHash
                     .eq(hash_secret(token))
-                    .and(entities::ApiToken::Column::Expiry.gt(OffsetDateTime::now_utc())),
+                    .and(crate::db::instant_after(
+                        db.get_database_backend(),
+                        sea_orm::sea_query::Expr::col(entities::ApiToken::Column::Expiry),
+                        OffsetDateTime::now_utc(),
+                    )),
             )
             .one(db)
             .await?

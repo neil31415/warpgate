@@ -116,6 +116,9 @@ mod m00108_ssh_post_quantum_host_key;
 mod m00109_post_quantum_policy;
 mod m00110_ssh_post_quantum_client_key;
 mod m00111_post_quantum_services;
+// Kept at this name: a neil2 database already recorded it. It is registered
+// after m00111 so a fresh database applies 0.32.0's migrations first.
+mod m00106_ticket_access_windows;
 
 pub(crate) mod helpers;
 
@@ -236,6 +239,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00109_post_quantum_policy::Migration),
             Box::new(m00110_ssh_post_quantum_client_key::Migration),
             Box::new(m00111_post_quantum_services::Migration),
+            Box::new(m00106_ticket_access_windows::Migration),
         ]
     }
 }
@@ -374,6 +378,82 @@ mod tests {
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
 
     use super::{migrate_database, migrate_database_down, migrate_database_up};
+
+    /// A neil2 database already applied `m00106_ticket_access_windows`. 0.32.0
+    /// uses that number for a different migration, so the ticket migration keeps
+    /// its name and runs after `m00111` on a fresh database. Upgrading neil2
+    /// must apply the 0.32.0 migrations and must not add the ticket columns twice.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_neil2_database_migrates_forward_onto_0_32_0() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+        use sea_orm_migration::{MigrationTrait, MigratorTrait, SchemaManager};
+
+        use super::Migrator;
+        use crate::m00106_ticket_access_windows;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        super::migrate_up_to(&db, "m00106_gitops_and_ssh_key_permissions").await;
+        m00106_ticket_access_windows::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO seaql_migrations (version, applied_at) VALUES ('m00106_ticket_access_windows', 0)",
+        )
+        .await
+        .unwrap();
+
+        Migrator::up(&db, None).await.unwrap();
+        for sql in [
+            "SELECT valid_from FROM tickets LIMIT 0",
+            "SELECT gitops_manage, ssh_keys_create FROM admin_roles LIMIT 0",
+            "SELECT post_quantum_only_clients FROM parameters LIMIT 0",
+            "SELECT ssh_post_quantum_host_key_enabled FROM parameters LIMIT 0",
+        ] {
+            db.query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                sql.to_owned(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{sql} after upgrade: {error}"));
+        }
+        assert!(
+            Migrator::get_pending_migrations(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let applied = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT version FROM seaql_migrations".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let versions: Vec<String> = applied
+            .into_iter()
+            .map(|row| row.try_get_by_index(0).unwrap())
+            .collect();
+        assert!(
+            versions
+                .iter()
+                .any(|version| version == "m00106_ticket_access_windows")
+        );
+        assert!(
+            versions
+                .iter()
+                .any(|version| version == "m00106_gitops_and_ssh_key_permissions")
+        );
+        // The 0.31.1-neil2 binary has no file for the 0.32.0 names, so it
+        // refuses to open this database. Rollback has to restore the backup.
+        let neil2_would_reject = versions
+            .iter()
+            .any(|version| version.starts_with("m00106_gitops") || version.starts_with("m00107_"));
+        assert!(neil2_would_reject);
+    }
 
     /// The full chain, and a step back and forth, through a pooled file-backed
     /// SQLite connection - the shape a real install uses.

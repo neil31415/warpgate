@@ -5,7 +5,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
-use warpgate_common::{TargetId, UserId, WarpgateError};
+use warpgate_common::{TargetId, UserId, WarpgateError, WeeklySchedule};
 use warpgate_db_entities::TicketRequest::TicketRequestStatus;
 use warpgate_db_entities::{Target, TicketRequest, User};
 
@@ -21,6 +21,10 @@ pub struct TicketRequestDetails {
     /// Empty if the target has been deleted
     pub target_name: Option<String>,
     pub requested_duration_seconds: Option<i64>,
+    pub valid_from: Option<OffsetDateTime>,
+    pub valid_until: Option<OffsetDateTime>,
+    pub timezone: Option<String>,
+    pub schedule: Option<WeeklySchedule>,
     pub description: String,
     pub status: TicketRequestStatus,
     pub resolved_by_user_id: Option<UserId>,
@@ -70,6 +74,10 @@ pub async fn batch_resolve_ticket_request_names(
             user_id: r.user_id,
             target_id: r.target_id,
             requested_duration_seconds: r.requested_duration_seconds,
+            valid_from: r.valid_from,
+            valid_until: r.valid_until,
+            timezone: r.timezone,
+            schedule: r.schedule,
             description: r.description,
             status: r.status,
             resolved_by_username: r

@@ -4,7 +4,9 @@ use poem_openapi::{ApiResponse, Object, OpenApi};
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, UserId, WarpgateError};
 use warpgate_common_http::AuthenticatedRequestContext;
-use warpgate_core::ticket_requests::{approve_ticket_request, deny_ticket_request};
+use warpgate_core::ticket_requests::{
+    approve_ticket_request, deny_ticket_request, revoke_ticket_request,
+};
 
 use super::AdminContext;
 use crate::api::ticket_request_details::{
@@ -26,6 +28,15 @@ struct DenyTicketRequestBody {
 #[derive(ApiResponse)]
 #[allow(clippy::large_enum_variant)]
 enum ApproveTicketRequestResponse {
+    #[oai(status = 200)]
+    Ok(Json<TicketRequestDetails>),
+    #[oai(status = 404)]
+    NotFound,
+}
+
+#[derive(ApiResponse)]
+#[allow(clippy::large_enum_variant)]
+enum RevokeTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<TicketRequestDetails>),
     #[oai(status = 404)]
@@ -97,6 +108,35 @@ impl Api {
                 }
             }
             None => Ok(DenyTicketRequestResponse::NotFound),
+        }
+    }
+
+    /// Revoke an approval that has not been activated yet.
+    #[oai(
+        path = "/ticket-requests/:id/revoke",
+        method = "post",
+        operation_id = "revoke_ticket_request"
+    )]
+    async fn api_revoke_ticket_request(
+        &self,
+        admin: AdminContext,
+        id: Path<Uuid>,
+        body: Json<DenyTicketRequestBody>,
+    ) -> Result<RevokeTicketRequestResponse, WarpgateError> {
+        admin.require(AdminPermission::TicketRequestsManage)?;
+
+        let uid = admin_user_id(&admin);
+        match revoke_ticket_request(&admin.services().db, id.0, uid, body.reason.clone()).await? {
+            Some(request) => {
+                match batch_resolve_ticket_request_names(&admin.services().db, vec![request])
+                    .await?
+                    .pop()
+                {
+                    Some(details) => Ok(RevokeTicketRequestResponse::Ok(Json(details))),
+                    None => Ok(RevokeTicketRequestResponse::NotFound),
+                }
+            }
+            None => Ok(RevokeTicketRequestResponse::NotFound),
         }
     }
 }

@@ -843,7 +843,11 @@ mod tests {
 
         let by_expiry = TargetSession::open_user_sessions_admitted_by_tickets(
             &db,
-            Ticket::Column::Expiry.lt(now),
+            crate::db::instant_before(
+                db.get_database_backend(),
+                Expr::col(Ticket::Column::Expiry),
+                now,
+            ),
         )
         .await
         .unwrap();

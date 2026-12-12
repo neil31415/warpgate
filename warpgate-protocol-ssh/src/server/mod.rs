@@ -21,6 +21,7 @@ pub use russh_handler::ServerHandler;
 pub use session::ServerSession;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::*;
@@ -143,6 +144,7 @@ async fn _handle_connection(
         .map(|text| format!("{}\r\n", text.replace("\r\n", "\n").replace('\n', "\r\n")));
 
     let handler = ServerHandler { event_tx, banner };
+    let russh_handle = Arc::new(Mutex::new(None));
 
     let russh_config = {
         let config = services.config.lock().await;
@@ -184,7 +186,12 @@ async fn _handle_connection(
     let protocol_task = AbortOnDropHandle::new(
         tokio::task::Builder::new()
             .name(&format!("SSH {id} protocol"))
-            .spawn(_run_stream(russh_config, wrapped_stream, handler))?,
+            .spawn(_run_stream(
+                russh_config,
+                wrapped_stream,
+                handler,
+                russh_handle.clone(),
+            ))?,
     );
 
     let session = match ServerSession::start(
@@ -195,6 +202,7 @@ async fn _handle_connection(
         event_rx,
         protocol_task,
         pre_auth,
+        russh_handle,
     )
     .await
     {
@@ -222,12 +230,14 @@ async fn _run_stream<R>(
     config: Arc<russh::server::Config>,
     socket: R,
     handler: ServerHandler,
+    russh_handle: Arc<Mutex<Option<russh::server::Handle>>>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ret = async move {
-        let (_, session) = russh::server::start_stream(config, socket, handler).await?;
+        let (handle, session) = russh::server::start_stream(config, socket, handler).await?;
+        *russh_handle.lock().await = Some(handle);
         session.await?;
         Ok(())
     }

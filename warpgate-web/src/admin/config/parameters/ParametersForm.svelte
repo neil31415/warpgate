@@ -67,7 +67,7 @@
             const loaded = parameters
             // A cleared nullable field is sent as an explicit null. undefined
             // is dropped by JSON.stringify, and the server would keep the
-            // old value
+            // old value. Only this page's fields are written.
             const parameterUpdate = Object.fromEntries(
                 fields.map(field => [field, loaded[field] ?? null]),
             ) as unknown as ParameterUpdate

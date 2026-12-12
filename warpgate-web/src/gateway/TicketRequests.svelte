@@ -20,7 +20,14 @@
     import InfoBox from 'common/InfoBox.svelte'
     import Loadable from 'common/Loadable.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
+    import TicketWindowForm from 'common/TicketWindowForm.svelte'
+    import TicketWindowSummary from 'common/TicketWindowSummary.svelte'
     import { statusColor, statusIcon } from 'common/ticketRequestStatus'
+    import {
+        browserTimeZone,
+        civilToDate,
+        type ScheduleDayId,
+    } from 'common/ticketWindow'
     import {
         type ActivatedTicketTargetInfo,
         api,
@@ -84,6 +91,19 @@
         paramDuration || formatDurationAsHumantime(DEFAULT_DURATION_SECONDS),
     )
     let durationTouched = $state(!!paramDuration)
+    let accessMode = $state<'duration' | 'window' | 'weekly'>('duration')
+    let timezone = $state(browserTimeZone())
+    let startCivil = $state('')
+    let endCivil = $state('')
+    let scheduleDays = $state<ScheduleDayId[]>([
+        'mon',
+        'tue',
+        'wed',
+        'thu',
+        'fri',
+    ])
+    let scheduleStart = $state('09:30')
+    let scheduleEnd = $state('18:00')
 
     let selectedTicketRequestTarget = $derived(
         ticketRequestTargets?.find(target => target.name === selectedTarget),
@@ -136,8 +156,51 @@
         descriptionRequired && !description.trim(),
     )
 
+    let windowError = $derived.by(() => {
+        if (accessMode === 'duration') {
+            return durationError
+        }
+        const end = endCivil ? civilToDate(endCivil, timezone) : undefined
+        const start = startCivil ? civilToDate(startCivil, timezone) : undefined
+        if (endCivil && !end) {
+            return `That end time does not exist in ${timezone}`
+        }
+        if (startCivil && !start) {
+            return `That start time does not exist in ${timezone}`
+        }
+        if (accessMode === 'window') {
+            if (!start || !end) {
+                return 'Choose a start and an end'
+            }
+            if (end <= start) {
+                return 'The window must end after it starts'
+            }
+            const seconds = (end.getTime() - start.getTime()) / 1000
+            if (maxDurationSeconds && seconds > maxDurationSeconds) {
+                return `Maximum duration: ${formatDurationAsHumantime(maxDurationSeconds)}`
+            }
+            return undefined
+        }
+        if (!scheduleDays.length) {
+            return 'Select at least one day'
+        }
+        if (scheduleEnd <= scheduleStart) {
+            return 'The daily window must end after it starts'
+        }
+        if (!end) {
+            return 'A weekly schedule needs an overall end'
+        }
+        const spanStart = start ?? new Date()
+        const span = (end.getTime() - spanStart.getTime()) / 1000
+        const maxSpan = $serverInfo?.ticketMaxScheduleSpanSeconds
+        if (maxSpan && span > maxSpan) {
+            return `Schedule must end within ${formatDurationAsHumantime(maxSpan)}`
+        }
+        return undefined
+    })
+
     let formInvalid = $derived(
-        !!durationError || descriptionMissing || !!unavailableTarget,
+        !!windowError || descriptionMissing || !!unavailableTarget,
     )
 
     async function load() {
@@ -166,11 +229,35 @@
         lastSecret = undefined
         lastTarget = undefined
         try {
+            const window =
+                accessMode === 'duration'
+                    ? {
+                          durationSeconds: durationSeconds || undefined,
+                      }
+                    : accessMode === 'window'
+                      ? {
+                            validFrom: civilToDate(startCivil, timezone),
+                            validUntil: civilToDate(endCivil, timezone),
+                            timezone,
+                        }
+                      : {
+                            validFrom: startCivil
+                                ? civilToDate(startCivil, timezone)
+                                : undefined,
+                            validUntil: civilToDate(endCivil, timezone),
+                            timezone,
+                            schedule: {
+                                days: scheduleDays,
+                                start: scheduleStart,
+                                end: scheduleEnd,
+                                timezone,
+                            },
+                        }
             const result = await api.createTicketRequest({
                 createTicketRequestBody: {
                     targetName: selectedTarget,
-                    durationSeconds: durationSeconds || undefined,
                     description: description || undefined,
+                    ...window,
                 },
             })
             if (result.autoApprovedTicketSecret) {
@@ -323,28 +410,33 @@
                         {/if}
                     </FormGroup>
 
-                    <FormGroup floating label="Duration">
-                        <input
-                            type="text"
-                            bind:value={durationText}
-                            class="form-control"
-                            class:is-invalid={!!durationError}
-                            placeholder="e.g. 8h, 30m, 1d"
-                            oninput={() => (durationTouched = true)}
-                        >
-                        {#if durationError}
-                            <div class="invalid-feedback">{durationError}</div>
-                        {:else if maxDurationSeconds}
-                            <small class="form-text text-muted">
+                    <TicketWindowForm
+                        bind:mode={accessMode}
+                        bind:timezone
+                        bind:durationText
+                        bind:startCivil
+                        bind:endCivil
+                        bind:days={scheduleDays}
+                        bind:scheduleStart
+                        bind:scheduleEnd
+                        durationError={accessMode === 'duration'
+                            ? durationError
+                            : windowError}
+                    />
+                    {#if accessMode === 'duration' && !durationError}
+                        <small class="form-text text-muted d-block mb-2">
+                            {#if maxDurationSeconds}
                                 Maximum:
-                                {formatDurationAsHumantime(maxDurationSeconds)}
-                            </small>
-                        {:else}
-                            <small class="form-text text-muted">
-                                Examples: 30m, 8h, 1d, 2h30m
-                            </small>
-                        {/if}
-                    </FormGroup>
+                                {formatDurationAsHumantime(maxDurationSeconds)}.
+                            {/if}
+                            {#if $serverInfo?.ticketApprovalGraceSeconds}
+                                After approval, activate within
+                                {formatDurationAsHumantime(
+                                    $serverInfo.ticketApprovalGraceSeconds,
+                                )}.
+                            {/if}
+                        </small>
+                    {/if}
                 </form>
             {:else if ticketRequestTargets}
                 <EmptyState
@@ -400,6 +492,13 @@
                                     >{request.description}</small
                                 >
                             {/if}
+                            <TicketWindowSummary
+                                validFrom={request.validFrom}
+                                validUntil={request.validUntil}
+                                timezone={request.timezone}
+                                schedule={request.schedule}
+                                durationSeconds={request.requestedDurationSeconds}
+                            />
                         </div>
                         {#if request.status === TicketRequestStatus.Approved &&
                             !request.ticketId}
@@ -442,6 +541,11 @@
                                     >{ticket.description}</small
                                 >
                             {/if}
+                            <TicketWindowSummary
+                                validFrom={ticket.validFrom}
+                                validUntil={ticket.expiry}
+                                schedule={ticket.schedule}
+                            />
                             {#if ticket.expiry}
                                 <small class="d-block text-muted">
                                     {expired ? 'Expired' : 'Expires'}

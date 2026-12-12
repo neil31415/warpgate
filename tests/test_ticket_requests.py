@@ -1,5 +1,6 @@
 import pytest
 import requests
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .api_client import admin_client, sdk
@@ -24,9 +25,19 @@ def _default_params(**overrides):
 
 
 def _disable_self_service(url):
-    """Reset self-service to disabled state."""
+    """Reset self-service, and put the duration cap back to the install default.
+
+    The cap lives on the shared Warpgate process. A test that lowers it to
+    7200s has to restore 8 hours, or a later file on the same xdist worker
+    rejects a 4-hour schedule.
+    """
     with admin_client(url) as api:
-        api.update_parameters(_default_params(ticket_self_service_enabled=False))
+        api.update_parameters(
+            _default_params(
+                ticket_self_service_enabled=False,
+                ticket_max_duration_seconds=8 * 3600,
+            )
+        )
 
 
 class TestTicketRequests:
@@ -624,5 +635,80 @@ class TestTicketRequests:
                 },
             )
             assert resp.status_code == 201
+        finally:
+            _disable_self_service(url)
+
+    def test_windowed_request_is_visible_to_the_approver_and_revocable(
+        self,
+        echo_server_port,
+        shared_wg: WarpgateProcess,
+    ):
+        """The stored window is the one the approver sees, and an unactivated approval can be revoked."""
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target, _role = self._setup_user_and_target(api, echo_server_port)
+            api.update_parameters(_default_params(
+                ticket_self_service_enabled=True,
+                ticket_auto_approve_existing_access=False,
+                ticket_request_show_all_targets=True,
+            ))
+
+        start = datetime.now(timezone.utc) + timedelta(hours=4)
+        end = start + timedelta(hours=2)
+        try:
+            session = self._login(url, user.username)
+            created = session.post(
+                f"{url}/@warpgate/api/ticket-requests",
+                json={
+                    "target_name": target.name,
+                    "description": "change window",
+                    "valid_from": start.isoformat(),
+                    "valid_until": end.isoformat(),
+                    "timezone": "Europe/Berlin",
+                },
+            )
+            assert created.status_code == 201, created.text
+            request_id = created.json()["request"]["id"]
+            assert created.json()["request"]["timezone"] == "Europe/Berlin"
+            assert created.json()["request"]["valid_from"] is not None
+            assert created.json()["request"]["valid_until"] is not None
+
+            listed = requests.get(
+                f"{url}/@warpgate/admin/api/ticket-requests",
+                headers={"X-Warpgate-Token": "token-value"},
+                params={"status": "Pending"},
+                verify=False,
+                timeout=10,
+            )
+            assert listed.status_code == 200, listed.text
+            pending = next(item for item in listed.json() if item["id"] == request_id)
+            assert pending["timezone"] == "Europe/Berlin"
+            assert pending["valid_from"] is not None
+            assert pending["valid_until"] is not None
+
+            approved = requests.post(
+                f"{url}/@warpgate/admin/api/ticket-requests/{request_id}/approve",
+                headers={"X-Warpgate-Token": "token-value"},
+                verify=False,
+                timeout=10,
+            )
+            assert approved.status_code == 200, approved.text
+            assert approved.json()["valid_from"] == pending["valid_from"]
+            assert approved.json()["valid_until"] == pending["valid_until"]
+
+            revoked = requests.post(
+                f"{url}/@warpgate/admin/api/ticket-requests/{request_id}/revoke",
+                headers={"X-Warpgate-Token": "token-value"},
+                json={"reason": "no longer needed"},
+                verify=False,
+                timeout=10,
+            )
+            assert revoked.status_code == 200, revoked.text
+            assert revoked.json()["status"] == "Revoked"
+
+            activated = session.post(
+                f"{url}/@warpgate/api/ticket-requests/{request_id}/activate",
+            )
+            assert activated.status_code in (400, 404)
         finally:
             _disable_self_service(url)
