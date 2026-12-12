@@ -35,10 +35,19 @@ Two checkouts of the same commit, in different directories, must produce the sam
 
 Profile in `Cargo.toml`, unchanged: `lto = "thin"`, `strip = "debuginfo"`, `trim-paths = "object"`.
 
-`RUSTFLAGS` replaces `.cargo/config.toml`, so the script repeats those flags and adds the remaps. `$ROOT` is the checkout, `$CARGO_HOME` defaults to `$HOME/.cargo`, `$SYSROOT` is `rustc --print sysroot`:
+The checkout has to be built at the path `/build/warpgate`. OpenSSL stores its modules directory as that path, and the C compiler stores the `-ffile-prefix-map` text. A bind mount gives every checkout the same path:
+
+```sh
+sudo mkdir -p /build
+sudo mount --bind /path/to/checkout /build/warpgate
+sudo --preserve-env=HOME,PATH,CARGO_HOME,RUSTUP_HOME /build/warpgate/docs/neil/reproducible-build.sh
+sudo umount /build/warpgate
+```
+
+`RUSTFLAGS` replaces `.cargo/config.toml`, so the script repeats the tokio cfg and uses one rustc thread. `-Zthreads=8` from the repo config is not bit-stable. `$ROOT` is `/build/warpgate`, `$CARGO_HOME` defaults to `$HOME/.cargo`, `$SYSROOT` is `rustc --print sysroot`:
 
 ```
---cfg tokio_unstable -Zthreads=8
+--cfg tokio_unstable -Zthreads=1
 --remap-path-prefix=$ROOT=/src
 --remap-path-prefix=$CARGO_HOME=/cargo
 --remap-path-prefix=$SYSROOT=/toolchain

@@ -6,6 +6,14 @@ set -euo pipefail
 
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
+# OpenSSL bakes its modules directory into the binary, and the C compiler
+# records the -ffile-prefix-map argument itself. Both contain the checkout
+# path. Bind-mounting every checkout at this path makes those strings match.
+if [[ "$ROOT" != "/build/warpgate" ]]; then
+  echo "This build must run with the checkout at /build/warpgate." >&2
+  echo "From the checkout: sudo mount --bind \"\$PWD\" /build/warpgate && sudo /build/warpgate/docs/neil/reproducible-build.sh" >&2
+  exit 1
+fi
 
 SOURCE_DATE_EPOCH=1797082550
 NODE_VERSION=v22.24.0
@@ -40,7 +48,9 @@ export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export TZ=UTC
 # Keep the flags from .cargo/config.toml. RUSTFLAGS replaces that list.
-export RUSTFLAGS="--cfg tokio_unstable -Zthreads=8 --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=${SYSROOT}=/toolchain --remap-path-prefix=${HOME}=/home"
+# -Zthreads=1: parallel rustc codegen is not bit-stable. .cargo/config.toml
+# asks for 8 threads; this recipe overrides that.
+export RUSTFLAGS="--cfg tokio_unstable -Zthreads=1 --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=${SYSROOT}=/toolchain --remap-path-prefix=${HOME}=/home"
 PREFIX_MAP="-ffile-prefix-map=${ROOT}=/src -ffile-prefix-map=${CARGO_HOME}=/cargo -ffile-prefix-map=${SYSROOT}=/toolchain -ffile-prefix-map=${HOME}=/home -frandom-seed=warpgate"
 export CFLAGS="${PREFIX_MAP}"
 export CXXFLAGS="${PREFIX_MAP}"
