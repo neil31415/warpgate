@@ -1,15 +1,16 @@
 # Build recipe for the v0.32.0 bastion binary
 
-The release binary is built from commit `47984763`, not from the branch head.
+The release binary is built from commit `47984763`, not from the branch head. This copy of the script pins `4798476322a8c4840f9ce826a962123767bf8559`. Save it, check out that commit, and run the saved copy. Do not set `WARPGATE_ALLOW_OTHER_COMMIT`.
 
 ```sh
+cp docs/neil/reproducible-build.sh /tmp/reproducible-build.sh
 git checkout 4798476322a8c4840f9ce826a962123767bf8559
-WARPGATE_ALLOW_OTHER_COMMIT=1 docs/neil/reproducible-build.sh
+bash /tmp/reproducible-build.sh
 ```
 
-`warpgate version` is compiled into the file. The lockfile bump was committed first, and the binary was built from that commit, so the version string is `v0.32.0-20-g47984763`. The docs commit after it updates this recipe, the update plan, and `EXPECTED_COMMIT`. Building that docs commit changes the version string and the hash. Do not install that build.
+`warpgate version` is compiled into the file. The lockfile bump was committed first, and the binary was built from that commit, so the version string is `v0.32.0-20-g47984763`. Later docs commits update this recipe and the pin. Building a docs commit changes the version string and the hash. Do not install that build.
 
-The copy of the script inside `47984763` still stops unless `HEAD` is `3edc1a7865295399b9da869f32fdd0dff5ad39e1`. The override above is how that commit was built, and how to rebuild it. The script on the branch head stops unless `HEAD` is `4798476322a8c4840f9ce826a962123767bf8559`. Checking out the release commit replaces the script, so the override is still required. Two checkouts of `47984763`, in different directories, must produce the same sha256.
+The copy of `docs/neil/reproducible-build.sh` stored inside `47984763` still pins `3edc1a7865295399b9da869f32fdd0dff5ad39e1`. `git checkout` of that commit puts that older copy back. Anyone who runs that older copy needs `WARPGATE_ALLOW_OTHER_COMMIT=1`. Two checkouts of `47984763`, in different directories, must produce the same sha256.
 
 Do not install `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd` (`3edc1a78`, 122535816 bytes). That binary links `p521` 0.14.0. Do not install `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea` (163958744 bytes). Building `b2dc9d52` produced sha256 `e190e641`… and `warpgate version` `v0.32.0-17-gb2dc9d52`. None of those is the binary to install.
 
@@ -22,7 +23,7 @@ Two checkouts, `/tmp/wg-p521-a` and `/tmp/wg-p521-b`, each bind-mounted at `/bui
 - sha256: `e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213`
 - size: 122651528 bytes
 - gzip sha256: `6ea33e45804f846630550f70ca01ee3b91bc5faeb7e6ee226fc7fcafc51204fe` (42766232 bytes)
-- Parts, 9 MiB each, under `/opt/cursor/artifacts/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, plus `SHA256SUMS`
+- Parts, 9 MiB each, on the shared box at `/workspace/dex/warpgate-v0.32.0/47984763/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, plus `SHA256SUMS`
 - Linked SQLite: 3.54.1 (`libsqlite3-sys` 0.40.0). `unixepoch` needs 3.38 or newer and truncates to whole seconds.
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". Use `warpgate version`.
@@ -60,7 +61,7 @@ The checkout has to be built at the path `/build/warpgate`. OpenSSL stores its m
 sudo mkdir -p /build/warpgate
 sudo mount --bind /path/to/checkout /build/warpgate
 sudo --preserve-env=PATH \
-  bash -c 'cd /build/warpgate && exec ./docs/neil/reproducible-build.sh'
+  bash -c 'cd /build/warpgate && exec bash /tmp/reproducible-build.sh'
 sudo umount /build/warpgate
 ```
 
@@ -92,10 +93,10 @@ The script sets `HOME`, `CARGO_HOME`, and `RUSTUP_HOME` itself. `$ROOT` is `/bui
 
 Default feature `sqlite`, plus `mysql,postgres,rdp-openssl-tls`. Do not pass `--no-default-features`.
 
-From a clean checkout of `4798476322a8c4840f9ce826a962123767bf8559`, not the branch head. The script in that commit still names `3edc1a78`, so the override is required:
+From a clean checkout of `4798476322a8c4840f9ce826a962123767bf8559`, not the branch head, run the saved copy of this script. That copy pins `47984763`, so do not set `WARPGATE_ALLOW_OTHER_COMMIT`. The script `git checkout` leaves in the tree still names `3edc1a78`; running that copy needs the override.
 
 ```sh
-WARPGATE_ALLOW_OTHER_COMMIT=1 docs/neil/reproducible-build.sh
+bash /tmp/reproducible-build.sh
 ```
 
 That runs `npm ci`, checks the jar, generates both API clients from the committed OpenAPI schemas, runs `npx vite build`, then:

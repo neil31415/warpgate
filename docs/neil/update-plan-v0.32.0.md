@@ -16,7 +16,7 @@ Unreadable text is not a missing expiry. SQL NULL stays open (a token or role wi
 
 Two checkouts in different directories, each bind-mounted at `/build/warpgate`, produced the same file. `cmp` was identical. This build is the `p521` 0.14.1 lockfile bump on top of the merged `390dab94` tree. Do not install `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd` (`3edc1a78`). That binary links `p521` 0.14.0. Do not install `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`.
 
-The lockfile commit was built before this plan was updated. `warpgate version` is `v0.32.0-20-g47984763`. The script inside that commit still names `3edc1a78`, so the rebuild command is `WARPGATE_ALLOW_OTHER_COMMIT=1 docs/neil/reproducible-build.sh`. The docs commit after it records the hash. Building the docs commit changes the version string.
+The lockfile commit was built before this plan was updated. `warpgate version` is `v0.32.0-20-g47984763`. This copy of the build script pins that commit, so a rebuild with this script does not set `WARPGATE_ALLOW_OTHER_COMMIT`. The copy stored inside `47984763` still names `3edc1a78` and needs the override. Building a later docs commit changes the version string.
 
 - Branch: `cursor/p521-0141-3998`
 - Release commit: `4798476322a8c4840f9ce826a962123767bf8559`
@@ -26,8 +26,8 @@ The lockfile commit was built before this plan was updated. `warpgate version` i
 - Build script: `docs/neil/reproducible-build.sh`
 - Features: `mysql,postgres,rdp-openssl-tls` added to the default `sqlite` feature
 - Profile: `lto = "thin"`, `strip = "debuginfo"`, `trim-paths = "object"`, `codegen-units = 1` for this build
-- Recipe: `/opt/cursor/artifacts/BUILD-RECIPE.md` and `docs/neil/BUILD-RECIPE.md`
-- Parts: `/opt/cursor/artifacts/warpgate.gz.part-*` and `/opt/cursor/artifacts/SHA256SUMS`
+- Recipe: `docs/neil/BUILD-RECIPE.md`, copied to `/workspace/dex/warpgate-v0.32.0/47984763/BUILD-RECIPE.md`
+- Parts: `/workspace/dex/warpgate-v0.32.0/47984763/` (`warpgate.gz.part-aa` through `warpgate.gz.part-ae` and `SHA256SUMS`)
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". The command is `warpgate version`.
 
