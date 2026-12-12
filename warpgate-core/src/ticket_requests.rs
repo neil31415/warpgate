@@ -807,6 +807,12 @@ fn grace_cutoff(now: OffsetDateTime, grace_seconds: i64) -> Option<OffsetDateTim
 /// Marks approvals whose window has closed, and duration-only approvals that
 /// were not activated within the grace period. Pending requests with an
 /// absolute end are expired too, so they cannot be approved afterwards.
+///
+/// The window comparison is the true instant. An approved request for a window
+/// that has not opened yet stays approved; activation is what mints the
+/// credential, and the credential is usable only once `valid_from` has arrived.
+/// Grace applies only to duration-only approvals (`valid_from`, `valid_until`,
+/// and `schedule` all null), counted from `resolved_at`, not from the window.
 pub async fn expire_lapsed_ticket_requests(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<u64, WarpgateError> {
@@ -823,7 +829,11 @@ pub async fn expire_lapsed_ticket_requests(
                 .is_in([TicketRequestStatus::Pending, TicketRequestStatus::Approved]),
         )
         .filter(TicketRequest::Column::TicketId.is_null())
-        .filter(TicketRequest::Column::ValidUntil.lt(now))
+        .filter(crate::db::instant_before(
+            db.get_database_backend(),
+            Expr::col(TicketRequest::Column::ValidUntil),
+            now,
+        ))
         .exec(db)
         .await?;
 
@@ -875,10 +885,14 @@ mod tests {
     use std::sync::Arc;
 
     use sea_orm::ActiveValue::Set;
-    use sea_orm::{ActiveModelTrait, Database, EntityTrait};
-    use time::{Duration, OffsetDateTime};
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, DatabaseBackend, EntityTrait, QueryFilter,
+        QueryTrait, Statement,
+    };
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration, OffsetDateTime, UtcOffset};
     use warpgate_common::{
-        ScheduleDay, TargetHTTPOptions, TargetOptions, Tls, UserId, WeeklySchedule,
+        AccessDenial, ScheduleDay, TargetHTTPOptions, TargetOptions, Tls, UserId, WeeklySchedule,
     };
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_entities::{Parameters, Target, Ticket, TicketRequest, User};
@@ -1896,5 +1910,346 @@ mod tests {
             Err(ActivateTicketRequestError::AlreadyActivated)
         ));
         assert_eq!(ticket_rows(&db).await, 1);
+    }
+
+    /// Fixed US Eastern offset from the live request, not the IANA zone, so the
+    /// test does not depend on whether the civil date is EST or EDT.
+    fn at_eastern(instant: OffsetDateTime) -> OffsetDateTime {
+        instant.to_offset(UtcOffset::from_hms(-5, 0, 0).unwrap())
+    }
+
+    /// What SQLite's bare `<` does with the stored text, next to `unixepoch`.
+    async fn stored_until_compared_with_now(
+        db: &sea_orm::DatabaseConnection,
+    ) -> (String, i64, i64) {
+        let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        let sql = format!(
+            "SELECT CAST(valid_until AS TEXT), \
+             valid_until < '{now}', \
+             unixepoch(valid_until) < unixepoch('{now}') \
+             FROM ticket_requests"
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: String = row.try_get_by_index(0).unwrap();
+        let text_lt: i64 = row.try_get_by_index(1).unwrap();
+        let instant_lt: i64 = row.try_get_by_index(2).unwrap();
+        (stored, text_lt, instant_lt)
+    }
+
+    /// The live failure: approved at 17:06 ET for a next-morning 07:00–10:00 ET
+    /// window, then expired at 10:00:05 UTC. `10:00-05:00` compared as text is
+    /// already less than `10:00Z`, five hours before the real end (15:00Z).
+    /// `now` here sits on the wall-clock-as-UTC instant and before the true end.
+    #[tokio::test]
+    async fn offset_window_approved_hours_early_stays_valid_until_the_true_end() {
+        let (db, config, user_id, _) = fixture().await;
+        let now = OffsetDateTime::now_utc();
+        // True start is four hours out. True end is five hours out, so its
+        // Eastern wall clock is `now` read as UTC.
+        let from = at_eastern(now + Duration::hours(4));
+        let until = at_eastern(now + Duration::hours(5));
+        assert_eq!(
+            until.unix_timestamp(),
+            (now + Duration::hours(5)).unix_timestamp()
+        );
+        assert_eq!(until.hour(), now.hour());
+        assert_eq!(until.minute(), now.minute());
+        assert_eq!(until.offset().whole_hours(), -5);
+
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(from),
+                valid_until: Some(until),
+                timezone: Some("America/New_York".into()),
+                schedule: None,
+                description: "saturday window".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.request.status, TicketRequestStatus::Pending);
+        assert!(created.request.requested_duration_seconds.is_none());
+        assert_eq!(
+            created.request.timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            created.request.valid_from.unwrap().unix_timestamp(),
+            from.unix_timestamp()
+        );
+        assert_eq!(
+            created.request.valid_until.unwrap().unix_timestamp(),
+            until.unix_timestamp()
+        );
+        assert_eq!(created.request.valid_from.unwrap().offset(), from.offset());
+        assert_eq!(
+            created.request.valid_until.unwrap().offset(),
+            until.offset()
+        );
+
+        let (stored, text_lt, instant_lt) = stored_until_compared_with_now(&db).await;
+        assert_eq!(stored, until.format(&Rfc3339).unwrap(), "{stored}");
+        assert!(
+            stored.contains("-05:00"),
+            "the offset has to survive into sqlite, got {stored}"
+        );
+        assert_eq!(
+            text_lt, 1,
+            "bare text compare treats the wall clock as UTC and would expire now"
+        );
+        assert_eq!(instant_lt, 0, "the true end is still five hours away");
+
+        let approved = approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.status, TicketRequestStatus::Approved);
+        let mut row: TicketRequest::ActiveModel = approved.into();
+        // Older than the fixture's one-hour grace. Grace must not apply.
+        row.resolved_at = Set(Some(OffsetDateTime::now_utc() - Duration::hours(48)));
+        row.update(&db).await.unwrap();
+
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 0);
+        let still = TicketRequest::Entity::find_by_id(created.request.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.status, TicketRequestStatus::Approved);
+        assert!(still.ticket_id.is_none());
+
+        let activated = activate_ticket_request(&db, created.request.id, user_id)
+            .await
+            .unwrap();
+        let ticket = Ticket::Entity::find_by_id(activated.request.ticket_id.unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ticket.valid_from.unwrap().unix_timestamp(),
+            from.unix_timestamp()
+        );
+        assert_eq!(
+            ticket.expiry.unwrap().unix_timestamp(),
+            until.unix_timestamp()
+        );
+        assert_eq!(ticket.valid_from.unwrap().offset(), from.offset());
+        let access = ticket.access();
+        assert_eq!(
+            access.denial(OffsetDateTime::now_utc()),
+            Some(AccessDenial::OutsideWindow),
+            "before the window the credential exists but is not usable"
+        );
+        assert!(access.denial(from).is_none(), "usable at window start");
+        assert!(
+            access.denial(until).is_none(),
+            "the end instant itself is still inside"
+        );
+        assert_eq!(
+            access.denial(until + Duration::seconds(1)),
+            Some(AccessDenial::OutsideWindow),
+            "expires at the true window end"
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_window_expires_once_the_true_end_has_passed() {
+        let (db, config, user_id, _) = fixture().await;
+        let now = OffsetDateTime::now_utc();
+        let created = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(at_eastern(now + Duration::hours(1))),
+                valid_until: Some(at_eastern(now + Duration::hours(2))),
+                timezone: Some("America/New_York".into()),
+                schedule: None,
+                description: "will close".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, created.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let closed = at_eastern(OffsetDateTime::now_utc() - Duration::seconds(30));
+        let mut row: TicketRequest::ActiveModel =
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        row.valid_from = Set(Some(at_eastern(closed - Duration::hours(1))));
+        row.valid_until = Set(Some(closed));
+        row.update(&db).await.unwrap();
+        let stored = TicketRequest::Entity::find_by_id(created.request.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.valid_until.unwrap().offset().whole_hours(), -5);
+        assert!(stored.valid_until.unwrap() < OffsetDateTime::now_utc());
+
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 1);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(created.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Expired
+        );
+        assert!(
+            activate_ticket_request(&db, created.request.id, user_id)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Grace still retires an unused duration-only approval, and the same sweep
+    /// leaves a scheduled approval alone even when its approval is older than
+    /// the grace period.
+    #[tokio::test]
+    async fn duration_only_grace_still_expires_and_spares_a_future_offset_window() {
+        let (db, config, user_id, _) = fixture().await;
+        let now = OffsetDateTime::now_utc();
+        let windowed = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: None,
+                valid_from: Some(at_eastern(now + Duration::hours(4))),
+                valid_until: Some(at_eastern(now + Duration::hours(5))),
+                timezone: Some("America/New_York".into()),
+                schedule: None,
+                description: "scheduled".into(),
+            },
+        )
+        .await
+        .unwrap();
+        approve_ticket_request(&db, windowed.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let duration = create_ticket_request(
+            &db,
+            &config,
+            CreateTicketRequestParams {
+                user_id,
+                username: "alice".into(),
+                target_name: "web".into(),
+                duration_seconds: Some(600),
+                valid_from: None,
+                valid_until: None,
+                timezone: None,
+                schedule: None,
+                description: "duration only".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(duration.request.valid_until.is_none());
+        approve_ticket_request(&db, duration.request.id, Some(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let stale = OffsetDateTime::now_utc() - Duration::hours(48);
+        for id in [windowed.request.id, duration.request.id] {
+            let mut row: TicketRequest::ActiveModel = TicketRequest::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+            row.resolved_at = Set(Some(stale));
+            row.update(&db).await.unwrap();
+        }
+
+        assert_eq!(expire_lapsed_ticket_requests(&db).await.unwrap(), 1);
+        assert_eq!(
+            TicketRequest::Entity::find_by_id(duration.request.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TicketRequestStatus::Expired
+        );
+        let scheduled = TicketRequest::Entity::find_by_id(windowed.request.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scheduled.status, TicketRequestStatus::Approved);
+        assert!(scheduled.ticket_id.is_none());
+    }
+
+    /// Ticket expiry uses the same comparison as the request sweep. A session
+    /// admitted by an offset-bearing ticket must not be closed while the true
+    /// end is still in the future.
+    #[tokio::test]
+    async fn offset_ticket_expiry_matches_the_instant_not_the_wall_clock() {
+        let (db, _, _, _) = fixture().await;
+        let now = OffsetDateTime::now_utc();
+        let future = crate::approvals::tests::seed_ticket(
+            &db,
+            None,
+            Some(at_eastern(now + Duration::hours(5))),
+        )
+        .await;
+        let past =
+            crate::approvals::tests::seed_ticket(&db, None, Some(now - Duration::minutes(1))).await;
+
+        let stmt = Ticket::Entity::find()
+            .filter(crate::db::instant_before(
+                db.get_database_backend(),
+                sea_orm::sea_query::Expr::col(Ticket::Column::Expiry),
+                OffsetDateTime::now_utc(),
+            ))
+            .build(DatabaseBackend::Sqlite);
+        assert!(
+            stmt.sql.contains("unixepoch"),
+            "sqlite must not compare the expiry text, got {}",
+            stmt.sql
+        );
+
+        let expired: Vec<Uuid> = Ticket::Entity::find()
+            .filter(crate::db::instant_before(
+                db.get_database_backend(),
+                sea_orm::sea_query::Expr::col(Ticket::Column::Expiry),
+                OffsetDateTime::now_utc(),
+            ))
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|ticket| ticket.id)
+            .collect();
+        assert_eq!(expired, vec![past]);
+        assert_ne!(future, past);
     }
 }

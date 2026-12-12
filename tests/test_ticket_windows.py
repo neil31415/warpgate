@@ -371,3 +371,63 @@ class TestTicketWindows:
         finally:
             with admin_client(url) as api:
                 api.update_parameters(_params(ticket_self_service_enabled=False))
+
+    def test_eastern_offset_window_is_not_expired_at_the_wall_clock(
+        self,
+        echo_server_port,
+        shared_wg: WarpgateProcess,
+    ):
+        """A -05:00 window stays approved while its wall clock, read as UTC, is past.
+
+        The sweep used to compare the stored RFC3339 text, so 10:00-05:00 expired
+        at 10:00Z. This window's true end is five hours ahead and its Eastern
+        wall clock is the current UTC time.
+        """
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target = _setup(api, echo_server_port)
+            api.update_parameters(_params())
+
+        try:
+            session = _login(url, user.username)
+            eastern = timezone(timedelta(hours=-5))
+            now = datetime.now(timezone.utc)
+            start = (now + timedelta(hours=4)).astimezone(eastern).replace(microsecond=0)
+            end = (now + timedelta(hours=5)).astimezone(eastern).replace(microsecond=0)
+            created = session.post(
+                f"{url}/@warpgate/api/ticket-requests",
+                json={
+                    "target_name": target.name,
+                    "valid_from": start.isoformat(timespec="seconds"),
+                    "valid_until": end.isoformat(timespec="seconds"),
+                    "timezone": "America/New_York",
+                    "description": "eastern window",
+                },
+            )
+            assert created.status_code == 201, created.text
+            request = created.json()["request"]
+            request_id = request["id"]
+            assert request["status"] == "Pending"
+            assert request.get("requested_duration_seconds") is None
+            assert request["timezone"] == "America/New_York"
+            stored_end = datetime.fromisoformat(request["valid_until"])
+            assert stored_end == end
+            assert stored_end.utcoffset() == timedelta(hours=-5)
+
+            admin = _admin(url)
+            approved = admin.post(
+                f"{url}/@warpgate/admin/api/ticket-requests/{request_id}/approve"
+            )
+            assert approved.status_code == 200, approved.text
+            assert approved.json()["status"] == "Approved"
+            assert datetime.fromisoformat(approved.json()["valid_until"]) == end
+
+            # One sweep interval is 5 seconds. The old comparison would already
+            # have expired this row, because the wall clock is the current UTC time.
+            time.sleep(8)
+            row = _ticket_request(admin, url, request_id)
+            assert row["status"] == "Approved", row
+            assert row.get("ticket_id") is None
+        finally:
+            with admin_client(url) as api:
+                api.update_parameters(_params(ticket_self_service_enabled=False))

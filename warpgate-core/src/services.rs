@@ -26,7 +26,7 @@ use warpgate_db_entities::{
 
 use crate::auth_state_store::ApprovalRequestSink;
 use crate::cluster::{Cluster, ClusterNotification, REAP_INTERVAL};
-use crate::db::connect_to_db_and_migrate;
+use crate::db::{connect_to_db_and_migrate, instant_before};
 use crate::helpers::i64_seconds_to_duration;
 use crate::login_protection::LoginProtectionService;
 use crate::rate_limiting::RateLimiterRegistry;
@@ -148,7 +148,11 @@ impl Services {
     pub async fn close_sessions_of_expired_tickets(&self) -> Result<(), WarpgateError> {
         let ids = TargetSession::open_user_sessions_admitted_by_tickets(
             &self.db,
-            Ticket::Column::Expiry.lt(OffsetDateTime::now_utc()),
+            instant_before(
+                self.db.get_database_backend(),
+                Expr::col(Ticket::Column::Expiry),
+                OffsetDateTime::now_utc(),
+            ),
         )
         .await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
