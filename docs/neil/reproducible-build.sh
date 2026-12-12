@@ -17,8 +17,11 @@ fi
 
 # The version string is compiled into the binary. Building any other commit,
 # including a later docs commit on this branch, changes the hash.
-# Building b2dc9d52 produced e190e641... and v0.32.0-17-gb2dc9d52.
-EXPECTED_COMMIT=3edc1a7865295399b9da869f32fdd0dff5ad39e1
+# The script inside 47984763 still names 3edc1a78. Rebuild that commit with
+# WARPGATE_ALLOW_OTHER_COMMIT=1. Building the docs commit that updates this
+# pin embeds a different version string. Building b2dc9d52 produced
+# e190e641... and v0.32.0-17-gb2dc9d52.
+EXPECTED_COMMIT=4798476322a8c4840f9ce826a962123767bf8559
 HEAD_COMMIT=$(git rev-parse HEAD)
 if [[ "$HEAD_COMMIT" != "$EXPECTED_COMMIT" && "${WARPGATE_ALLOW_OTHER_COMMIT:-}" != 1 ]]; then
   echo "HEAD is $HEAD_COMMIT." >&2
