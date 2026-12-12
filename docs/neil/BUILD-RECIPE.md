@@ -4,9 +4,14 @@ Two checkouts of the same commit, in different directories, must produce the sam
 
 ## Result
 
-- Commit: recorded with the matching hashes, once the two builds agree
-- `warpgate version`: recorded with the matching hashes
-- sha256: recorded with the matching hashes
+Two checkouts, `/tmp/wg-repro-a` and `/tmp/wg-repro-b`, each bind-mounted at `/build/warpgate` and built with this script. `cmp` reported the binaries identical.
+
+- Commit: `3edc1a7865295399b9da869f32fdd0dff5ad39e1`
+- `warpgate version`: `v0.32.0-14-g3edc1a78`
+- sha256: `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`
+- size: 122535816 bytes
+- gzip sha256: `a191e6667ed53b7cc17d85d4d17fc24acc6868a17726c1c7ed5b2cd0dfac75ae` (42423587 bytes)
+- Parts, 9 MiB each, under `/opt/cursor/artifacts/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, plus `SHA256SUMS`
 - Linked SQLite: 3.54.1 (`libsqlite3-sys` 0.40.0). `unixepoch` needs 3.38 or newer and truncates to whole seconds.
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". Use `warpgate version`.
@@ -38,9 +43,11 @@ Profile in `Cargo.toml`, unchanged: `lto = "thin"`, `strip = "debuginfo"`, `trim
 The checkout has to be built at the path `/build/warpgate`. OpenSSL stores its modules directory as that path, and the C compiler stores the `-ffile-prefix-map` text. A bind mount gives every checkout the same path:
 
 ```sh
-sudo mkdir -p /build
+sudo mkdir -p /build/warpgate
 sudo mount --bind /path/to/checkout /build/warpgate
-sudo --preserve-env=HOME,PATH,CARGO_HOME,RUSTUP_HOME /build/warpgate/docs/neil/reproducible-build.sh
+sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME \
+  env HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  bash -c 'cd /build/warpgate && exec ./docs/neil/reproducible-build.sh'
 sudo umount /build/warpgate
 ```
 
