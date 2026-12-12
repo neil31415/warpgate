@@ -14,16 +14,16 @@ Unreadable text is not a missing expiry. SQL NULL stays open (a token or role wi
 
 ## Binary this plan was written against
 
-Filled in after the clean release build. The binary is the commit named here, not the documentation commit that records the hash.
+The binary is the implementation commit named here. The documentation commit that records this hash does not change the binary.
 
 - Branch: `base-v0.32.0`
-- Implementation commit: `COMMIT_SHA`
-- `warpgate version`: `VERSION_STRING`
+- Implementation commit: `272d6455ede780d8f5ddd7d380967f7ff7829fa2`
+- `warpgate version`: `v0.32.0-11-g272d6455`
 - Features: `mysql,postgres,rdp-openssl-tls` added to the default `sqlite` feature
-- sha256: `SHA256`
-- size: `SIZE` bytes
+- sha256: `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`
+- size: `163958744` bytes
 - Recipe: `/opt/cursor/artifacts/BUILD-RECIPE.md`
-- Binary copy: `/opt/cursor/artifacts/warpgate`
+- Binary copy: `/opt/cursor/artifacts/warpgate.gz` (gzip -9; `gunzip -c warpgate.gz > warpgate`). The sha256 above is the uncompressed file. The gzip is sha256 `8ee8a6da631e7254f8e9ebb3d37ff69b4b6b760243581591072b855ce5ad6bf1`, 51613638 bytes.
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". The command is `warpgate version`.
 
@@ -148,7 +148,7 @@ sudo systemctl status <unit> --no-pager
 sudo journalctl -u <unit> -n 80 --no-pager
 ```
 
-The new log line `Warpgate` includes the version. It must be `VERSION_STRING`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
+The new log line `Warpgate` includes the version. It must be `v0.32.0-11-g272d6455`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
 
 Watch the log for a migration error. A clean start has applied `m00106_gitops_and_ssh_key_permissions` through `m00111_post_quantum_services`. `m00106_ticket_access_windows` is already recorded on neil2 and is skipped.
 
@@ -158,7 +158,7 @@ Do not reboot for this update. If the VM reboots for another reason, the LUKS di
 
 ## 5. Checks after start
 
-1. The service is active and `warpgate version` is `VERSION_STRING`.
+1. The service is active and `warpgate version` is `v0.32.0-11-g272d6455`.
 2. An existing duration-only ticket still works.
 3. Create a self-service request a few hours ahead, timezone `America/New_York`, with `valid_from` and `valid_until` and no `duration_seconds`. The stored `valid_until` is the same instant and its text ends in `Z` (new writes are UTC). Approve it. Wait at least 15 seconds. Status stays `Approved`, `ticket_id` is empty, and the log does not say `Expired N unactivated ticket requests`.
 4. Repeat with a `Z` window and with a `+05:30` window, each a few hours ahead. Both stay `Approved` across a sweep. The stored text ends in `Z` in all three cases.
