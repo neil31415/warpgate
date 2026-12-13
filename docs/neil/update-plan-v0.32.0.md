@@ -14,24 +14,28 @@ Unreadable text is not a missing expiry. SQL NULL stays open (a token or role wi
 
 ## Binary this plan was written against
 
-Two checkouts in different directories, each bind-mounted at `/build/warpgate`, produced the same file. `cmp` was identical. Do not install the earlier build `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`.
+Two checkouts in different directories, each bind-mounted at `/build/warpgate`, produced the same file. `cmp` was identical. This build is the `p521` 0.14.1 lockfile bump on top of the merged `390dab94` tree. Do not install `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd` (`3edc1a78`). That binary links `p521` 0.14.0. Do not install `e2a5a035dd9fae21ae64c09c09441eecbfbe15e0b8fdea36c0d68615f5ba02ea`.
 
-- Branch: `base-v0.32.0`
-- Implementation commit: `3edc1a7865295399b9da869f32fdd0dff5ad39e1`
-- `warpgate version`: `v0.32.0-14-g3edc1a78`
-- sha256: `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`
-- size: 122535816 bytes
+The lockfile commit was built before this plan was updated. `warpgate version` is `v0.32.0-20-g47984763`. This copy of the build script pins that commit, so a rebuild with this script does not set `WARPGATE_ALLOW_OTHER_COMMIT`. The copy stored inside `47984763` still names `3edc1a78` and needs the override. Building a later docs commit changes the version string.
+
+- Branch: `cursor/p521-0141-3998`
+- Release commit: `4798476322a8c4840f9ce826a962123767bf8559`
+- `warpgate version`: `v0.32.0-20-g47984763`
+- sha256: `e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213`
+- size: 122651528 bytes
 - Build script: `docs/neil/reproducible-build.sh`
 - Features: `mysql,postgres,rdp-openssl-tls` added to the default `sqlite` feature
 - Profile: `lto = "thin"`, `strip = "debuginfo"`, `trim-paths = "object"`, `codegen-units = 1` for this build
-- Recipe: `/opt/cursor/artifacts/BUILD-RECIPE.md` and `docs/neil/BUILD-RECIPE.md`
-- Parts: `/opt/cursor/artifacts/warpgate.gz.part-*` and `/opt/cursor/artifacts/SHA256SUMS`
+- Recipe: `docs/neil/BUILD-RECIPE.md`, copied to `/workspace/dex/warpgate-v0.32.0/47984763/BUILD-RECIPE.md`
+- Parts: `/workspace/dex/warpgate-v0.32.0/47984763/` (`warpgate.gz.part-aa` through `warpgate.gz.part-ae` and `SHA256SUMS`)
 
 `warpgate --version` is not a flag. It exits with "unexpected argument found". The command is `warpgate version`.
 
 A rebuild on another machine will not have this hash unless it uses the same commit, the same `SOURCE_DATE_EPOCH`, the same toolchain, and the same features. Record the sha256 of the file you are about to install.
 
 There is no new tag.
+
+`RUSTSEC-2026-0662` is a nonce reuse in `p521` 0.14.0 when a private key deterministically signs a prehash of 66 bytes or more through `sign_prehash`. Ordinary `sign` hashes the message to 64 bytes and is not that path. Warpgate does not generate P-521 host, client, CA, or TLS keys, and nothing in this tree calls `sign_prehash` on a P-521 key. No Warpgate-generated key needs rotating for this bump. An imported `ecdsa-sha2-nistp521` key used only for normal SSH signatures can stay.
 
 ## What went wrong, and what else had the same bug
 
@@ -170,12 +174,12 @@ SQL
 
 Do this when nobody is in a session. The restart closes live sessions.
 
-The files are on the shared box in `/workspace/dex/warpgate-v0.32.0/3edc1a78/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, `warpgate.gz`, `warpgate`, `SHA256SUMS`, and `BUILD-RECIPE.md`. From a machine that can read that directory and reach the bastion:
+The files are on the shared box in `/workspace/dex/warpgate-v0.32.0/47984763/`: `warpgate.gz.part-aa` through `warpgate.gz.part-ae`, `warpgate.gz`, `warpgate`, `SHA256SUMS`, and `BUILD-RECIPE.md`. From a machine that can read that directory and reach the bastion:
 
 ```sh
 # Replace the placeholder with the admin account on 192.168.86.37 before running.
 BASTION='<your-admin-user-on-.37>@192.168.86.37'
-SRC=/workspace/dex/warpgate-v0.32.0/3edc1a78
+SRC=/workspace/dex/warpgate-v0.32.0/47984763
 KEX=(-o KexAlgorithms=mlkem768x25519-sha256)
 ssh "${KEX[@]}" "$BASTION" 'mkdir -p /tmp/warpgate-new'
 scp "${KEX[@]}" \
@@ -191,7 +195,7 @@ scp "${KEX[@]}" \
   "$BASTION:/tmp/warpgate-new/"
 ```
 
-On the bastion, `sha256sum -c` only proves the files match the `SHA256SUMS` that was copied with them. Also compare the `warpgate` line in that file, and the sha256 of the installed file, to the full hash Tess signed off: `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`. Stop if either comparison differs.
+On the bastion, `sha256sum -c` only proves the files match the `SHA256SUMS` that was copied with them. Also compare the `warpgate` line in that file, and the sha256 of the installed file, to the full hash Tess signed off: `e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213`. Stop if either comparison differs.
 
 ```sh
 cd /tmp/warpgate-new
@@ -199,7 +203,7 @@ sha256sum -c SHA256SUMS
 grep ' warpgate$' SHA256SUMS
 sha256sum warpgate
 # both of the last two commands must show
-# 6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd
+# e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213
 ```
 
 No reboot. The disk stays unlocked. The first start applies the migrations. They are not reversed by putting the old binary back.
@@ -208,13 +212,13 @@ No reboot. The disk stays unlocked. The first start applies the migrations. They
 # service is still stopped from the backup step
 sudo install -m 0755 /tmp/warpgate-new/warpgate <binary>
 sha256sum <binary>
-# must print 6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd
+# must print e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213
 sudo systemctl start <unit>
 sudo systemctl status <unit> --no-pager
 sudo journalctl -u <unit> -n 80 --no-pager
 ```
 
-The new log line `Warpgate` includes the version. It must be `v0.32.0-14-g3edc1a78`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
+The new log line `Warpgate` includes the version. It must be `v0.32.0-20-g47984763`. It must not be `v0.31.1-neil1` or bare `v0.31.1-neil2`.
 
 Watch the log for a migration error. A clean start has applied `m00106_gitops_and_ssh_key_permissions` through `m00111_post_quantum_services`. `m00106_ticket_access_windows` is already recorded on neil2 and is skipped.
 
@@ -224,7 +228,7 @@ Do not reboot for this update. If the VM reboots for another reason, the LUKS di
 
 ## 5. Checks after start
 
-1. The service is active and `warpgate version` is `v0.32.0-14-g3edc1a78`. The sha256 of the installed file is `6fc5acc95177ef9a85627aa5def0314c1b0d46db8b7e58b2e40d787eafefeffd`.
+1. The service is active and `warpgate version` is `v0.32.0-20-g47984763`. The sha256 of the installed file is `e4a5bf1430589e18832331321110ad58464ac9e698524fcccceb6fe4c77c0213`.
 2. An existing duration-only ticket still works.
 3. Create a self-service request a few hours ahead, timezone `America/New_York`, with `valid_from` and `valid_until` and no `duration_seconds`. The stored `valid_until` is the same instant and its text ends in `Z` (new writes are UTC). Approve it. Wait at least 15 seconds. Status stays `Approved`, `ticket_id` is empty, and the log does not say `Expired N unactivated ticket requests`.
 4. Repeat with a `Z` window and with a `+05:30` window, each a few hours ahead. Both stay `Approved` across a sweep. The stored text ends in `Z` in all three cases.
